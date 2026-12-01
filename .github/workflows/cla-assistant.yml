@@ -191,11 +191,8 @@ jobs:
           ALLOWLIST: ${{ inputs.allowlist }}
           PR: ${{ github.event.pull_request.number || github.event.issue.number }}
           REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          COMMITS=$(gh api graphql \
-            -F owner="${REPO%/*}" -F name="${REPO#*/}" -F number="$PR" \
-            -f query='query($owner: String!, $name: String!, $number: Int!) {
+          QUERY: |
+            query($owner: String!, $name: String!, $number: Int!) {
               repository(owner: $owner, name: $name) {
                 pullRequest(number: $number) {
                   commits(first: 100) {
@@ -206,7 +203,12 @@ jobs:
                   }
                 }
               }
-            }')
+            }
+        run: |
+          set -euo pipefail
+          COMMITS=$(gh api graphql \
+            -F owner="${REPO%/*}" -F name="${REPO#*/}" -F number="$PR" \
+            -f query="$QUERY")
           LIST=$(jq -er --arg allowlist "$ALLOWLIST" '
             ($allowlist | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))) as $exempt
             | if any($exempt[]; contains("*")) then error("Allowlist entries must be exact logins") else . end

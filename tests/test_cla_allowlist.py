@@ -144,7 +144,7 @@ def run_allowlist_step(tmp_path, commits, allowlist=None, api_status=0, payload=
     assert steps.index(step) < steps.index(action)
     assert step["env"]["PR"] == "${{ github.event.pull_request.number || github.event.issue.number }}"
     assert step["env"]["ALLOWLIST"] == "${{ inputs.allowlist }}"
-    assert "commits(first: 100)" in step["run"]
+    assert "commits(first: 100)" in step["env"]["QUERY"]
     fake_gh = tmp_path / "gh"
     fake_gh.write_text('#!/bin/bash\nprintf "%s" "$API_RESPONSE"\nexit "$API_STATUS"\n')
     fake_gh.chmod(0o755)
@@ -163,6 +163,7 @@ def run_allowlist_step(tmp_path, commits, allowlist=None, api_status=0, payload=
             "GITHUB_OUTPUT": str(output),
             "PR": "870",
             "REPO": "mindsdb/anton",
+            "QUERY": step["env"]["QUERY"],
         },
         capture_output=True,
         text=True,
