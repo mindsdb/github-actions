@@ -35,7 +35,8 @@ FILTERED_UPSTREAM = "github-actions[bot]"
 # The suffix therefore proves an entry is a bot, but its absence does not prove
 # the entry is a person. Every such machine account is named here so the check
 # below still fails on a human login that nobody named.
-MACHINE_USERS = frozenset({"snyk-bot"})
+# Claude Code commits as claude (GitHub user ID 81847).
+MACHINE_USERS = frozenset({"snyk-bot", "claude"})
 
 
 def allowlist_default() -> str:
@@ -88,7 +89,7 @@ def test_no_duplicates():
 
 
 @pytest.mark.parametrize(
-    "impostor", ["robotnik", "sabotage", "elliotbotson", "dependabot-impostor"]
+    "impostor", ["robotnik", "sabotage", "elliotbotson", "dependabot-impostor", "claude-contributor"]
 )
 def test_the_default_does_not_exempt_a_lookalike(impostor):
     """Replays the action's own matcher against logins a wildcard would have let through."""
@@ -103,7 +104,7 @@ def test_the_default_does_not_exempt_a_lookalike(impostor):
 
 
 @pytest.mark.parametrize(
-    "bot", ["dependabot[bot]", "mindsdb-release-train[bot]", "snyk-bot"]
+    "bot", ["dependabot[bot]", "mindsdb-release-train[bot]", "snyk-bot", "claude"]
 )
 def test_the_bots_that_actually_open_pull_requests_stay_exempt(bot):
     """A bot cannot post the agreement sentence, so dropping it means a permanent red check.
