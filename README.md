@@ -625,9 +625,16 @@ reads committers rather than pull request authors. `dependabot[bot]` and
 `mindsdb-release-train[bot]` open their own pull requests and commit them.
 `snyk-bot` opens none: a human opens the Snyk upgrade pull request and
 `snyk-bot` is the committer inside it, so such a PR has two committers and the
-human still signs. Claude Code commits as `claude` (GitHub ID 81847). Both
-`snyk-bot` and `claude` have ordinary GitHub logins without a `[bot]` suffix. `github-actions[bot]`
+human still signs. Claude Code commits as `claude` (GitHub ID 81847). Its
+exemption applies only beside a committer outside the allowlist, who must sign.
+A Claude-only PR stays blocked until a human adds a commit and signs.
+Both `snyk-bot` and `claude` have ordinary GitHub logins without a `[bot]` suffix. `github-actions[bot]`
 needs no entry: the action already filters user id 41898282 in `graphql.ts`.
+
+The conditional exemption resolves identities exactly as the pinned action does:
+author account, committer account, then git author or committer name. It inspects
+the same first 100 commits as that action, so a signer outside that window cannot
+enable the exemption. An API failure stops the check rather than granting it.
 
 **Never put a `*` in that list.** The action compiles `bot*` to
 `new RegExp("bot.*")` and calls `.test()`, which is unanchored and searches

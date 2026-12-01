@@ -12,7 +12,10 @@ The matching logic these tests encode lives in the action, not here:
 that depend on them.
 """
 
+import json
+import os
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -114,3 +117,112 @@ def test_the_bots_that_actually_open_pull_requests_stay_exempt(bot):
     `pattern === committer` and the real committer login has no suffix.
     """
     assert bot in entries()
+
+
+def commit_identity(author=None, committer=None, author_name="Claude", committer_name="Claude"):
+    return {
+        "node": {
+            "commit": {
+                "author": {"name": author_name, "user": author},
+                "committer": {"name": committer_name, "user": committer},
+            }
+        }
+    }
+
+
+CLAUDE = {"login": "claude", "databaseId": 81847}
+HUMAN = {"login": "contributor", "databaseId": 12345}
+ACTIONS_BOT = {"login": "github-actions[bot]", "databaseId": 41898282}
+
+
+def run_allowlist_step(tmp_path, commits, allowlist=None, api_status=0, payload=None):
+    spec = yaml.safe_load(_WORKFLOW.read_text(encoding="utf-8"))
+    steps = spec["jobs"]["CLAssistant"]["steps"]
+    step = next(step for step in steps if step.get("id") == "allowlist")
+    action = next(step for step in steps if step.get("name") == "CLA Assistant")
+    assert action["with"]["allowlist"] == "${{ steps.allowlist.outputs.list }}"
+    assert steps.index(step) < steps.index(action)
+    assert step["env"]["PR"] == "${{ github.event.pull_request.number || github.event.issue.number }}"
+    assert step["env"]["ALLOWLIST"] == "${{ inputs.allowlist }}"
+    assert "commits(first: 100)" in step["run"]
+    fake_gh = tmp_path / "gh"
+    fake_gh.write_text('#!/bin/bash\nprintf "%s" "$API_RESPONSE"\nexit "$API_STATUS"\n')
+    fake_gh.chmod(0o755)
+    output = tmp_path / "output"
+    response = payload if payload is not None else {
+        "data": {"repository": {"pullRequest": {"commits": {"edges": commits}}}}
+    }
+    result = subprocess.run(
+        ["bash", "-c", step["run"]],
+        env={
+            **os.environ,
+            "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+            "API_RESPONSE": json.dumps(response),
+            "API_STATUS": str(api_status),
+            "ALLOWLIST": allowlist_default() if allowlist is None else allowlist,
+            "GITHUB_OUTPUT": str(output),
+            "PR": "870",
+            "REPO": "mindsdb/anton",
+        },
+        capture_output=True,
+        text=True,
+    )
+    return result, output.read_text() if output.exists() else ""
+
+
+@pytest.mark.parametrize(
+    ("commits", "exempt_claude"),
+    [
+        ([commit_identity(CLAUDE)], False),
+        ([commit_identity(CLAUDE), commit_identity(HUMAN)], True),
+        ([commit_identity(CLAUDE, HUMAN)], False),
+        ([commit_identity(None, CLAUDE, author_name="contributor")], False),
+        ([commit_identity(CLAUDE), commit_identity(None, HUMAN)], True),
+        ([commit_identity(CLAUDE), commit_identity(author_name="contributor")], True),
+        ([commit_identity(CLAUDE), commit_identity(ACTIONS_BOT)], False),
+        ([commit_identity(CLAUDE), commit_identity(None, ACTIONS_BOT)], False),
+        ([commit_identity(CLAUDE), commit_identity(HUMAN, ACTIONS_BOT)], True),
+        ([commit_identity(CLAUDE), commit_identity(author_name="snyk-bot")], False),
+        ([commit_identity(CLAUDE), commit_identity(author_name="claude-contributor")], True),
+        ([commit_identity(CLAUDE), commit_identity(author_name="")], False),
+        ([], False),
+    ],
+)
+def test_conditional_exemption_uses_resolved_identity(tmp_path, commits, exempt_claude):
+    result, output = run_allowlist_step(tmp_path, commits)
+    assert result.returncode == 0, result.stderr
+    expected = [entry for entry in entries() if entry != "claude" or exempt_claude]
+    assert output == f"list={','.join(expected)}\n"
+
+
+@pytest.mark.parametrize(
+    ("allowlist", "expected"),
+    [
+        ("", ""),
+        ("snyk-bot", "snyk-bot"),
+        (" claude , contributor , snyk-bot ", "contributor,snyk-bot"),
+        (" claude , , snyk-bot ", "claude,snyk-bot"),
+    ],
+)
+def test_custom_allowlist_does_not_count_exempt_committers(tmp_path, allowlist, expected):
+    result, output = run_allowlist_step(
+        tmp_path, [commit_identity(CLAUDE), commit_identity(HUMAN)], allowlist=allowlist
+    )
+    assert result.returncode == 0, result.stderr
+    assert output == f"list={expected}\n"
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"api_status": 1},
+        {"payload": {"data": {"repository": {"pullRequest": None}}}},
+        {"allowlist": "claude, contrib*"},
+    ],
+)
+def test_lookup_errors_and_wildcards_fail_closed(tmp_path, options):
+    result, output = run_allowlist_step(
+        tmp_path, [commit_identity(CLAUDE), commit_identity(HUMAN)], **options
+    )
+    assert result.returncode != 0
+    assert output == ""

@@ -66,7 +66,10 @@
 # upgrade pull request and `snyk-bot` is the committer inside it, so such a PR
 # has two committers and the human still signs.
 #
-# Claude Code commits as `claude` (GitHub ID 81847). Both `claude` and
+# Claude Code commits as `claude` (GitHub ID 81847), but a person drives it.
+# Exempt it only beside a committer outside the allowlist, who must sign.
+# A Claude-only PR stays blocked until a human adds a commit and signs.
+# Both `claude` and
 # `snyk-bot` have no `[bot]` suffix. GitHub reserves that
 # suffix for the account it mints alongside a GitHub App; Snyk commits from an
 # ordinary account it owns, which GitHub types "User". Listing it as
@@ -95,7 +98,7 @@ on:
         type: string
         required: true
       allowlist:
-        description: "Comma-separated logins exempt from signing. Bots only; see the header. Override only for a genuine one-off."
+        description: "Comma-separated exact bot logins exempt from signing. Claude also requires a non-exempt committer; see the header."
         type: string
         default: 'dependabot[bot], mindsdb-release-train[bot], snyk-bot, claude'
       path-to-signatures:
@@ -181,6 +184,43 @@ jobs:
             -f branch="${LEDGER_BRANCH}" \
             -f content="${CONTENT}" --jq .content.sha
 
+      - name: Exempt claude only beside a committer who must sign
+        id: allowlist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ALLOWLIST: ${{ inputs.allowlist }}
+          PR: ${{ github.event.pull_request.number || github.event.issue.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          COMMITS=$(gh api graphql \
+            -F owner="${REPO%/*}" -F name="${REPO#*/}" -F number="$PR" \
+            -f query='query($owner: String!, $name: String!, $number: Int!) {
+              repository(owner: $owner, name: $name) {
+                pullRequest(number: $number) {
+                  commits(first: 100) {
+                    edges { node { commit {
+                      author { name user { login databaseId } }
+                      committer { name user { login databaseId } }
+                    } } }
+                  }
+                }
+              }
+            }')
+          LIST=$(jq -er --arg allowlist "$ALLOWLIST" '
+            ($allowlist | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))) as $exempt
+            | if any($exempt[]; contains("*")) then error("Allowlist entries must be exact logins") else . end
+            | .data.repository.pullRequest.commits.edges
+            | if type != "array" then error("Could not read PR committers") else . end
+            | map(.node.commit | .author.user // .committer.user // .author // .committer)
+            | map(select(.databaseId != 41898282) | .login // .name)
+            | map(select(. != null and . != ""))
+            | map(select(. as $login | $exempt | index($login) | not))
+            | if length > 0 then $exempt else ($exempt | map(select(. != "claude"))) end
+            | join(",")
+          ' <<< "$COMMITS")
+          echo "list=$LIST" >> "$GITHUB_OUTPUT"
+
       - name: "CLA Assistant"
         uses: contributor-assistant/github-action@ca4a40a7d1004f18d9960b404b97e5f30a505a08 # v2.6.1
         env:
@@ -189,4 +229,4 @@ jobs:
           path-to-signatures: ${{ inputs.path-to-signatures }}
           path-to-document: ${{ inputs.path-to-document }}
           branch: ${{ inputs.branch }}
-          allowlist: ${{ inputs.allowlist }}
+          allowlist: ${{ steps.allowlist.outputs.list }}
