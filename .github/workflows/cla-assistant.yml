@@ -184,51 +184,44 @@ jobs:
             -f branch="${LEDGER_BRANCH}" \
             -f content="${CONTENT}" --jq .content.sha
 
-      - name: Exempt claude only beside a committer who must sign
-        id: allowlist
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ALLOWLIST: ${{ inputs.allowlist }}
-          PR: ${{ github.event.pull_request.number || github.event.issue.number }}
-          REPO: ${{ github.repository }}
-          QUERY: |
-            query($owner: String!, $name: String!, $number: Int!) {
-              repository(owner: $owner, name: $name) {
-                pullRequest(number: $number) {
-                  commits(first: 100) {
-                    edges { node { commit {
-                      author { name user { login databaseId } }
-                      committer { name user { login databaseId } }
-                    } } }
-                  }
-                }
-              }
-            }
+      # Check out only the immutable upstream action, never the caller's PR.
+      - name: Fetch the pinned CLA Assistant
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: contributor-assistant/github-action
+          ref: ca4a40a7d1004f18d9960b404b97e5f30a505a08 # v2.6.1
+          path: cla-assistant
+          persist-credentials: false
+
+      # Upstream is archived. Adapt its allowlist at the point where it already
+      # has the resolved, deduplicated, bot-filtered committers for this check.
+      - name: Apply conditional Claude exemption
+        if: github.event.action != 'closed'
+        shell: python
         run: |
-          set -euo pipefail
-          COMMITS=$(gh api graphql \
-            -F owner="${REPO%/*}" -F name="${REPO#*/}" -F number="$PR" \
-            -f query="$QUERY")
-          LIST=$(jq -er --arg allowlist "$ALLOWLIST" '
-            ($allowlist | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))) as $exempt
-            | if any($exempt[]; contains("*")) then error("Allowlist entries must be exact logins") else . end
-            | .data.repository.pullRequest.commits.edges
-            | if type != "array" then error("Could not read PR committers") else . end
-            | map(.node.commit | .author.user // .committer.user // .author // .committer)
-            | map(select(.databaseId != 41898282) | .login // .name)
-            | map(select(. != null and . != ""))
-            | map(select(. as $login | $exempt | index($login) | not))
-            | if length > 0 then $exempt else ($exempt | map(select(. != "claude"))) end
-            | join(",")
-          ' <<< "$COMMITS")
-          echo "list=$LIST" >> "$GITHUB_OUTPUT"
+          from pathlib import Path
+
+          bundle = Path("cla-assistant/dist/index.js")
+          source = bundle.read_text()
+          anchor = "    return committersAfterAllowListCheck;"
+          if source.count(anchor) != 1:
+              raise SystemExit("Pinned CLA Assistant allowlist function has changed")
+          source = source.replace(anchor, """
+              if (input.getAllowListItem().includes('*')) {
+                  throw new Error('Allowlist entries must be exact logins');
+              }
+              if (!committersAfterAllowListCheck.some(person => person.name)) {
+                  return committers.filter(person => person && (person.name === 'claude' || committersAfterAllowListCheck.includes(person)));
+              }
+          """ + anchor)
+          bundle.write_text(source)
 
       - name: "CLA Assistant"
-        uses: contributor-assistant/github-action@ca4a40a7d1004f18d9960b404b97e5f30a505a08 # v2.6.1
+        uses: ./cla-assistant
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           path-to-signatures: ${{ inputs.path-to-signatures }}
           path-to-document: ${{ inputs.path-to-document }}
           branch: ${{ inputs.branch }}
-          allowlist: ${{ steps.allowlist.outputs.list }}
+          allowlist: ${{ inputs.allowlist }}

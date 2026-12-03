@@ -16,6 +16,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -135,95 +136,98 @@ HUMAN = {"login": "contributor", "databaseId": 12345}
 ACTIONS_BOT = {"login": "github-actions[bot]", "databaseId": 41898282}
 
 
-def run_allowlist_step(tmp_path, commits, allowlist=None, api_status=0, payload=None):
-    spec = yaml.safe_load(_WORKFLOW.read_text(encoding="utf-8"))
-    steps = spec["jobs"]["CLAssistant"]["steps"]
-    step = next(step for step in steps if step.get("id") == "allowlist")
-    action = next(step for step in steps if step.get("name") == "CLA Assistant")
-    assert action["with"]["allowlist"] == "${{ steps.allowlist.outputs.list }}"
-    assert steps.index(step) < steps.index(action)
-    assert step["env"]["PR"] == "${{ github.event.pull_request.number || github.event.issue.number }}"
-    assert step["env"]["ALLOWLIST"] == "${{ inputs.allowlist }}"
-    assert "commits(first: 100)" in step["env"]["QUERY"]
-    fake_gh = tmp_path / "gh"
-    fake_gh.write_text('#!/bin/bash\nprintf "%s" "$API_RESPONSE"\nexit "$API_STATUS"\n')
-    fake_gh.chmod(0o755)
-    output = tmp_path / "output"
-    response = payload if payload is not None else {
-        "data": {"repository": {"pullRequest": {"commits": {"edges": commits}}}}
-    }
-    result = subprocess.run(
-        ["bash", "-c", step["run"]],
-        env={
-            **os.environ,
-            "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
-            "API_RESPONSE": json.dumps(response),
-            "API_STATUS": str(api_status),
-            "ALLOWLIST": allowlist_default() if allowlist is None else allowlist,
-            "GITHUB_OUTPUT": str(output),
-            "PR": "870",
-            "REPO": "mindsdb/anton",
-            "QUERY": step["env"]["QUERY"],
-        },
-        capture_output=True,
-        text=True,
-    )
-    return result, output.read_text() if output.exists() else ""
+@pytest.fixture(scope="module")
+def signer_scripts(tmp_path_factory):
+    """Exercise the actual pinned resolver and filter with an offline GraphQL response."""
+    if "CLA_ACTION_DIR" not in os.environ:
+        pytest.skip("Set CLA_ACTION_DIR to the pinned action checkout (CI supplies it)")
+    root = tmp_path_factory.mktemp("cla")
+    bundle = root / "cla-assistant/dist/index.js"
+    bundle.parent.mkdir(parents=True)
+    source = (Path(os.environ["CLA_ACTION_DIR"]) / "dist/index.js").read_text()
+    bundle.write_text(source)
+    steps = yaml.safe_load(_WORKFLOW.read_text())["jobs"]["CLAssistant"]["steps"]
+    patch = next(step for step in steps if step.get("name") == "Apply conditional Claude exemption")
+    assert patch["if"] == "github.event.action != 'closed'"
+    assert steps[-1]["uses"] == "./cla-assistant"
+    assert steps[-1]["with"]["allowlist"] == "${{ inputs.allowlist }}"
+    subprocess.run([sys.executable, "-c", patch["run"]], cwd=root, check=True)
+    patched = bundle.read_text()
+    # Extract the two compiled functions and supply their external dependencies.
+    resolver = patched[patched.index("var __awaiter", patched.index("/***/ 5157:")):
+                       patched.index("commit.committer;", patched.index("const extractUserFromCommit")) + len("commit.committer;")]
+    harness = """
+const [edges, allowlist] = JSON.parse(process.argv[2]);
+const input = { getAllowListItem: () => allowlist };
+const _ = { escapeRegExp: s => s.replaceAll('*', '\\\\*') };
+const context = { repo: {}, issue: { number: 1 } };
+const octokit = { graphql: async () => ({ repository: { pullRequest: { commits: { edges } } } }) };
+function __nccwpck_require__(id) { return { context, octokit }; }
+""" + resolver
+    invoke = """
+getCommitters().then(people => console.log(JSON.stringify(checkAllowList(people).map(p => p.name))));
+"""
+    scripts = []
+    for name, code in [("base", source), ("head", patched)]:
+        signer_filter = code[code.index("function isUserNotInAllowList"):
+                             code.index("exports.checkAllowList = checkAllowList")]
+        script = root / f"{name}.cjs"
+        script.write_text(harness + "\n" + signer_filter + invoke)
+        scripts.append(script)
+    return scripts
 
 
-@pytest.mark.parametrize(
-    ("commits", "exempt_claude"),
-    [
-        ([commit_identity(CLAUDE)], False),
-        ([commit_identity(CLAUDE), commit_identity(HUMAN)], True),
-        ([commit_identity(CLAUDE, HUMAN)], False),
-        ([commit_identity(None, CLAUDE, author_name="contributor")], False),
-        ([commit_identity(CLAUDE), commit_identity(None, HUMAN)], True),
-        ([commit_identity(CLAUDE), commit_identity(author_name="contributor")], True),
-        ([commit_identity(CLAUDE), commit_identity(ACTIONS_BOT)], False),
-        ([commit_identity(CLAUDE), commit_identity(None, ACTIONS_BOT)], False),
-        ([commit_identity(CLAUDE), commit_identity(HUMAN, ACTIONS_BOT)], True),
-        ([commit_identity(CLAUDE), commit_identity(author_name="snyk-bot")], False),
-        ([commit_identity(CLAUDE), commit_identity(author_name="claude-contributor")], True),
-        ([commit_identity(CLAUDE), commit_identity(author_name="")], False),
-        ([], False),
-    ],
-)
-def test_conditional_exemption_uses_resolved_identity(tmp_path, commits, exempt_claude):
-    result, output = run_allowlist_step(tmp_path, commits)
-    assert result.returncode == 0, result.stderr
-    expected = [entry for entry in entries() if entry != "claude" or exempt_claude]
-    assert output == f"list={','.join(expected)}\n"
+@pytest.fixture
+def signer_script(signer_scripts):
+    return signer_scripts[1]
 
 
-@pytest.mark.parametrize(
-    ("allowlist", "expected"),
-    [
-        ("", ""),
-        ("snyk-bot", "snyk-bot"),
-        (" claude , contributor , snyk-bot ", "contributor,snyk-bot"),
-        (" claude , , snyk-bot ", "claude,snyk-bot"),
-    ],
-)
-def test_custom_allowlist_does_not_count_exempt_committers(tmp_path, allowlist, expected):
-    result, output = run_allowlist_step(
-        tmp_path, [commit_identity(CLAUDE), commit_identity(HUMAN)], allowlist=allowlist
-    )
-    assert result.returncode == 0, result.stderr
-    assert output == f"list={expected}\n"
+@pytest.mark.parametrize(("commits", "signers"), [
+    ([commit_identity(CLAUDE)], ["claude"]),
+    ([commit_identity(CLAUDE), commit_identity(HUMAN)], ["contributor"]),
+    ([commit_identity(CLAUDE, HUMAN)], ["claude"]),
+    ([commit_identity(None, CLAUDE)], ["claude"]),
+    ([commit_identity(CLAUDE), commit_identity(None, HUMAN)], ["contributor"]),
+    ([commit_identity(CLAUDE), commit_identity(author_name="contributor")], ["contributor"]),
+    ([commit_identity(CLAUDE), commit_identity(ACTIONS_BOT)], ["claude"]),
+    ([commit_identity(CLAUDE), commit_identity(author_name="snyk-bot")], ["claude"]),
+    ([commit_identity(CLAUDE), commit_identity(ACTIONS_BOT),
+      commit_identity(author_name=ACTIONS_BOT["login"])], ["claude"]),
+    ([commit_identity(CLAUDE), commit_identity(author_name=ACTIONS_BOT["login"]),
+      commit_identity(ACTIONS_BOT)], [ACTIONS_BOT["login"]]),
+    ([], []),
+])
+def test_required_signers(signer_script, commits, signers):
+    output = subprocess.check_output(["node", signer_script, json.dumps([commits, allowlist_default()])])
+    assert json.loads(output) == signers
 
 
-@pytest.mark.parametrize(
-    "options",
-    [
-        {"api_status": 1},
-        {"payload": {"data": {"repository": {"pullRequest": None}}}},
-        {"allowlist": "claude, contrib*"},
-    ],
-)
-def test_lookup_errors_and_wildcards_fail_closed(tmp_path, options):
-    result, output = run_allowlist_step(
-        tmp_path, [commit_identity(CLAUDE), commit_identity(HUMAN)], **options
-    )
+@pytest.mark.parametrize(("allowlist", "signers"), [
+    ("", ["claude", "contributor"]),
+    (" claude , contributor ", ["claude"]),
+    (" claude , snyk-bot ", ["contributor"]),
+])
+def test_caller_allowlist(signer_script, allowlist, signers):
+    commits = [commit_identity(CLAUDE), commit_identity(HUMAN)]
+    output = subprocess.check_output(["node", signer_script, json.dumps([commits, allowlist])])
+    assert json.loads(output) == signers
+
+
+def test_wildcard_fails_closed(signer_script):
+    result = subprocess.run(["node", signer_script, json.dumps([[commit_identity(CLAUDE)], "cl*"])],
+                            capture_output=True, text=True)
     assert result.returncode != 0
-    assert output == ""
+    assert "Allowlist entries must be exact logins" in result.stderr
+
+
+@pytest.mark.parametrize(("commits", "signed", "before", "after"), [
+    ([commit_identity(CLAUDE)], [], False, False),
+    ([commit_identity(CLAUDE), commit_identity(HUMAN)], [], False, False),
+    ([commit_identity(CLAUDE), commit_identity(HUMAN)], ["contributor"], False, True),
+    ([commit_identity(HUMAN)], ["contributor"], True, True),
+])
+def test_base_and_head_signature_decisions(signer_scripts, commits, signed, before, after):
+    base_allowlist = ",".join(entry for entry in entries() if entry != "claude")
+    for script, allowlist, expected in zip(signer_scripts, [base_allowlist, allowlist_default()], [before, after]):
+        result = subprocess.check_output(["node", script, json.dumps([commits, allowlist])])
+        assert set(json.loads(result)).issubset(signed) == expected
