@@ -59,14 +59,18 @@
 # was a former colleague still exempt from signing.
 #
 # Bots stay, because a bot cannot sign: it cannot post the agreement sentence,
-# so with no exemption its pull request is red forever. Three are listed, and
+# so with no exemption its pull request is red forever. Four are listed, and
 # the check reads COMMITTERS rather than pull request authors.
 # `dependabot[bot]` and `mindsdb-release-train[bot]` open their own pull
 # requests and commit them. `snyk-bot` opens none: a human opens the Snyk
 # upgrade pull request and `snyk-bot` is the committer inside it, so such a PR
 # has two committers and the human still signs.
 #
-# `snyk-bot` is also the one entry with no `[bot]` suffix. GitHub reserves that
+# Claude Code commits as `claude` (GitHub ID 81847), but a person drives it.
+# Exempt it only beside a committer outside the allowlist, who must sign.
+# A Claude-only PR stays blocked until a human adds a commit and signs.
+# Both `claude` and
+# `snyk-bot` have no `[bot]` suffix. GitHub reserves that
 # suffix for the account it mints alongside a GitHub App; Snyk commits from an
 # ordinary account it owns, which GitHub types "User". Listing it as
 # `snyk-bot[bot]` matched nobody, since matching is `pattern === committer`.
@@ -94,9 +98,9 @@ on:
         type: string
         required: true
       allowlist:
-        description: "Comma-separated logins exempt from signing. Bots only; see the header. Override only for a genuine one-off."
+        description: "Comma-separated exact bot logins exempt from signing. Claude also requires a non-exempt committer; see the header."
         type: string
-        default: 'dependabot[bot], mindsdb-release-train[bot], snyk-bot'
+        default: 'dependabot[bot], mindsdb-release-train[bot], snyk-bot, claude'
       path-to-signatures:
         description: "Signature ledger path inside the calling repo"
         type: string
@@ -180,8 +184,40 @@ jobs:
             -f branch="${LEDGER_BRANCH}" \
             -f content="${CONTENT}" --jq .content.sha
 
+      # Check out only the immutable upstream action, never the caller's PR.
+      - name: Fetch the pinned CLA Assistant
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: contributor-assistant/github-action
+          ref: ca4a40a7d1004f18d9960b404b97e5f30a505a08 # v2.6.1
+          path: cla-assistant
+          persist-credentials: false
+
+      # Upstream is archived. Adapt its allowlist at the point where it already
+      # has the resolved, deduplicated, bot-filtered committers for this check.
+      - name: Apply conditional Claude exemption
+        if: github.event.action != 'closed'
+        shell: python
+        run: |
+          from pathlib import Path
+
+          bundle = Path("cla-assistant/dist/index.js")
+          source = bundle.read_text()
+          anchor = "    return committersAfterAllowListCheck;"
+          if source.count(anchor) != 1:
+              raise SystemExit("Pinned CLA Assistant allowlist function has changed")
+          source = source.replace(anchor, """
+              if (input.getAllowListItem().includes('*')) {
+                  throw new Error('Allowlist entries must be exact logins');
+              }
+              if (!committersAfterAllowListCheck.some(person => person.name)) {
+                  return committers.filter(person => person && (person.name === 'claude' || committersAfterAllowListCheck.includes(person)));
+              }
+          """ + anchor)
+          bundle.write_text(source)
+
       - name: "CLA Assistant"
-        uses: contributor-assistant/github-action@ca4a40a7d1004f18d9960b404b97e5f30a505a08 # v2.6.1
+        uses: ./cla-assistant
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:

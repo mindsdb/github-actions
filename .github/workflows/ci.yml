@@ -46,7 +46,17 @@ jobs:
       - name: Set up uv
         uses: astral-sh/setup-uv@v7
 
+      - name: Fetch CLA Assistant for signer regression tests
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: contributor-assistant/github-action
+          ref: ca4a40a7d1004f18d9960b404b97e5f30a505a08
+          path: cla-assistant
+          persist-credentials: false
+
       - name: Unit-test the shared CI scripts
+        env:
+          CLA_ACTION_DIR: cla-assistant
         run: uv run --with pyyaml --with pytest --python 3.12 -m pytest tests/ -q
 
       - name: Check that this repo's own reusables compose
