@@ -71,8 +71,8 @@ class Repo:
         self.checkout("staging")
         self.git("merge", "-q", "--no-ff", "main", "-m", "Sync main back into staging after release")
 
-    def runner(self, argv):
-        return subprocess.run(list(argv), cwd=self.path, capture_output=True, text=True, check=False)
+    def runner(self, argv, *, stdin=None):
+        return subprocess.run(list(argv), cwd=self.path, input=stdin, capture_output=True, text=True, check=False)
 
 
 def add_greeting_on_staging(repo: Repo) -> str:
@@ -156,6 +156,98 @@ def test_a_held_hotfix_lands_after_a_release(repo):
 
     assert result.outcome is Outcome.MERGED_AS_HELD
     assert repo.git("rev-parse", "HEAD^{tree}") == staging_tree
+
+
+def test_a_held_hotfix_lands_when_staging_has_other_lines_beside_it(repo):
+    # Staging adds a section, then the hotfix appends lines under it. Main gets the same lines
+    # straight under its own last line, so the two patches differ only in their context lines.
+    repo.checkout("staging")
+    repo.write("other.js", "one\nsetup\n")
+    repo.commit("docs: setup section")
+    repo.write("other.js", "one\nsetup\nhotfix note\n")
+    repo.commit("fix: hotfix note")
+    repo.checkout("main")
+    repo.write("other.js", "one\nhotfix note\n")
+    repo.commit("fix: hotfix note")
+    repo.checkout("staging")
+    staging_tree = repo.git("rev-parse", "HEAD^{tree}")
+
+    result = sync_staging.sync(repo.runner, "main", "Sync main into staging")
+
+    assert result.outcome is Outcome.MERGED_AS_HELD
+    assert result.conflicts == ("other.js",)
+    assert [commit.subject for commit in result.held] == ["fix: hotfix note"]
+    assert repo.git("rev-parse", "HEAD^{tree}") == staging_tree
+    assert subprocess.run(["git", "merge-base", "--is-ancestor", "main", "HEAD"], cwd=repo.path).returncode == 0
+
+
+def test_a_held_hotfix_in_a_file_that_is_not_utf8_lands_through_the_default_runner(repo, monkeypatch):
+    # The changed-lines check reads whole diffs, so a Latin-1 byte must pass through to `git patch-id`.
+    repo.checkout("staging")
+    (repo.path / "other.js").write_bytes(b"one\nsetup\n")
+    repo.commit("docs: setup section")
+    (repo.path / "other.js").write_bytes(b"one\nsetup\ncaf\xe9\n")
+    repo.commit("fix: hotfix note")
+    repo.checkout("main")
+    (repo.path / "other.js").write_bytes(b"one\ncaf\xe9\n")
+    repo.commit("fix: hotfix note")
+    repo.checkout("staging")
+    monkeypatch.chdir(repo.path)
+
+    result = sync_staging.sync(sync_staging._run, "main", "Sync main into staging")
+
+    assert result.outcome is Outcome.MERGED_AS_HELD
+    assert [commit.subject for commit in result.held] == ["fix: hotfix note"]
+
+
+def test_a_deletion_that_only_looks_held_fails(repo):
+    # Staging deletes a different `}` and edits the line beside main's. The changed lines match with
+    # no context, but staging still has the brace main deleted, so keeping staging's side would lose it.
+    braces = "a\n}\nb\nc\nd\ne\nf\nx\n}\ny\n"
+    repo.write("braces.js", braces)
+    repo.commit("braces")
+    repo.git("branch", "-f", "staging", "main")
+    repo.checkout("staging")
+    repo.write("braces.js", braces.replace("a\n}\n", "a\n", 1))
+    repo.commit("refactor: drop the first brace")
+    repo.write("braces.js", braces.replace("a\n}\n", "a\n", 1).replace("x\n", "X2\n"))
+    repo.commit("refactor: rename x")
+    repo.checkout("main")
+    repo.write("braces.js", braces.replace("x\n}\n", "x\n"))
+    repo.commit("fix: drop the second brace")
+    repo.checkout("staging")
+    head = repo.git("rev-parse", "HEAD")
+
+    result = sync_staging.sync(repo.runner, "main", "Sync main into staging")
+
+    assert result.outcome is Outcome.NEEDS_A_PERSON
+    assert result.differs == ("braces.js",)
+    assert repo.git("rev-parse", "HEAD") == head
+
+
+def test_the_same_line_added_at_another_spot_fails(repo):
+    # Staging adds the note at the top and edits the last line; main adds the same note under the
+    # last line. The patches match with no context, but main's note would be lost.
+    lines = "one\ntwo\nthree\nfour\nfive\nsix\nseven\n"
+    repo.write("notes.js", lines)
+    repo.commit("notes")
+    repo.git("branch", "-f", "staging", "main")
+    repo.checkout("staging")
+    repo.write("notes.js", "note\n" + lines)
+    repo.commit("docs: note")
+    repo.write("notes.js", "note\n" + lines.replace("seven", "SEVEN"))
+    repo.commit("docs: shout seven")
+    repo.checkout("main")
+    repo.write("notes.js", lines + "note\n")
+    repo.commit("docs: note")
+    repo.checkout("staging")
+    head = repo.git("rev-parse", "HEAD")
+
+    result = sync_staging.sync(repo.runner, "main", "Sync main into staging")
+
+    assert result.outcome is Outcome.NEEDS_A_PERSON
+    assert result.differs == ("notes.js",)
+    assert repo.git("rev-parse", "HEAD") == head
 
 
 def test_a_conflict_on_a_change_staging_lacks_fails_and_leaves_staging_unchanged(repo):
