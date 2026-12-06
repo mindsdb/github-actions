@@ -71,8 +71,8 @@ class Repo:
         self.checkout("staging")
         self.git("merge", "-q", "--no-ff", "main", "-m", "Sync main back into staging after release")
 
-    def runner(self, argv):
-        return subprocess.run(list(argv), cwd=self.path, capture_output=True, text=True, check=False)
+    def runner(self, argv, *, input=None):
+        return subprocess.run(list(argv), cwd=self.path, input=input, capture_output=True, text=True, check=False)
 
 
 def add_greeting_on_staging(repo: Repo) -> str:
@@ -156,6 +156,48 @@ def test_a_held_hotfix_lands_after_a_release(repo):
 
     assert result.outcome is Outcome.MERGED_AS_HELD
     assert repo.git("rev-parse", "HEAD^{tree}") == staging_tree
+
+
+def test_a_held_hotfix_lands_when_staging_has_other_lines_beside_it(repo):
+    # Staging adds a section, then the hotfix appends lines under it. Main gets the same lines
+    # straight under its own last line, so the two patches differ only in their context lines.
+    repo.checkout("staging")
+    repo.write("other.js", "one\nsetup\n")
+    repo.commit("docs: setup section")
+    repo.write("other.js", "one\nsetup\nhotfix note\n")
+    repo.commit("fix: hotfix note")
+    repo.checkout("main")
+    repo.write("other.js", "one\nhotfix note\n")
+    repo.commit("fix: hotfix note")
+    repo.checkout("staging")
+    staging_tree = repo.git("rev-parse", "HEAD^{tree}")
+
+    result = sync_staging.sync(repo.runner, "main", "Sync main into staging")
+
+    assert result.outcome is Outcome.MERGED_AS_HELD
+    assert result.conflicts == ("other.js",)
+    assert [commit.subject for commit in result.held] == ["fix: hotfix note"]
+    assert repo.git("rev-parse", "HEAD^{tree}") == staging_tree
+    assert subprocess.run(["git", "merge-base", "--is-ancestor", "main", "HEAD"], cwd=repo.path).returncode == 0
+
+
+def test_a_held_hotfix_in_a_file_that_is_not_utf8_lands_through_the_default_runner(repo, monkeypatch):
+    # The changed-lines check reads whole diffs, so a Latin-1 byte must pass through to `git patch-id`.
+    repo.checkout("staging")
+    (repo.path / "other.js").write_bytes(b"one\nsetup\n")
+    repo.commit("docs: setup section")
+    (repo.path / "other.js").write_bytes(b"one\nsetup\ncaf\xe9\n")
+    repo.commit("fix: hotfix note")
+    repo.checkout("main")
+    (repo.path / "other.js").write_bytes(b"one\ncaf\xe9\n")
+    repo.commit("fix: hotfix note")
+    repo.checkout("staging")
+    monkeypatch.chdir(repo.path)
+
+    result = sync_staging.sync(sync_staging._run, "main", "Sync main into staging")
+
+    assert result.outcome is Outcome.MERGED_AS_HELD
+    assert [commit.subject for commit in result.held] == ["fix: hotfix note"]
 
 
 def test_a_conflict_on_a_change_staging_lacks_fails_and_leaves_staging_unchanged(repo):

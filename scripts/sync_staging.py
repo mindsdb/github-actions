@@ -12,10 +12,14 @@ So on a conflict this records main as merged and keeps staging's content
 main brings:
 
 1. Every commit main gained since the merge base has an equal patch among the
-   staging commits made since main last came in. Releases squash staging into
-   main, so older staging commits never join main's history. Comparing with
-   them would let a commit from releases ago vouch for a change staging has
-   since undone.
+   staging commits made since main last came in. A patch counts as equal when
+   `git rev-list --cherry-mark` matches it, or when its patch id from a diff
+   with no context lines matches a staging commit's. The second test catches a
+   hotfix that staging holds beside other lines main lacks: the changed lines
+   are the same, but the three context lines `--cherry-mark` hashes differ.
+   Releases squash staging into main, so older staging commits never join
+   main's history. Comparing with them would let a commit from releases ago
+   vouch for a change staging has since undone.
 2. Main's changes that merge cleanly change nothing: with each conflict
    resolved to staging's side, the merge gives staging's own tree. This catches
    a change staging applied and then reverted, which still has its equal patch.
@@ -36,9 +40,11 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from enum import Enum
-from typing import Callable, Sequence
+from typing import Protocol, Sequence
 
-Runner = Callable[[Sequence[str]], "subprocess.CompletedProcess[str]"]
+
+class Runner(Protocol):
+    def __call__(self, argv: Sequence[str], *, input: str | None = None) -> "subprocess.CompletedProcess[str]": ...
 
 
 class Outcome(Enum):
@@ -60,18 +66,19 @@ class Commit:
 class SyncResult:
     outcome: Outcome
     conflicts: tuple[str, ...] = ()  # files the plain merge conflicted on
-    held: tuple[Commit, ...] = ()  # main commits with an equal patch among staging's commits since the last sync
+    held: tuple[Commit, ...] = ()  # main commits with an equal patch (check 1) among staging's commits since the last sync
     lacking: tuple[Commit, ...] = ()  # main commits with none
     merges: tuple[Commit, ...] = ()  # merge commits on main, which have no patch to compare
     differs: tuple[str, ...] = ()  # files main's side would still change with every conflict resolved to staging's
 
 
-def _run(argv: Sequence[str]) -> "subprocess.CompletedProcess[str]":
-    return subprocess.run(list(argv), capture_output=True, text=True, check=False)
+def _run(argv: Sequence[str], *, input: str | None = None) -> "subprocess.CompletedProcess[str]":
+    # surrogateescape carries a diff's non-UTF-8 bytes through to `git patch-id` unchanged.
+    return subprocess.run(list(argv), input=input, capture_output=True, text=True, errors="surrogateescape", check=False)
 
 
-def _git(runner: Runner, *args: str) -> str:
-    result = runner(["git", *args])
+def _git(runner: Runner, *args: str, input: str | None = None) -> str:
+    result = runner(["git", *args], input=input)
     if result.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)} failed: {result.stderr.strip() or result.stdout.strip()}")
     return result.stdout
@@ -79,6 +86,18 @@ def _git(runner: Runner, *args: str) -> str:
 
 def _commit(runner: Runner, sha: str) -> Commit:
     return Commit(sha, _git(runner, "log", "-1", "--format=%s", sha).strip())
+
+
+def _zero_context_patch_ids(runner: Runner, *revs: str) -> dict[str, str]:
+    """Map each non-merge commit in `revs` to the patch id of its diff with no context lines.
+
+    Only the changed lines and their paths feed the id, so the same change made
+    beside different neighboring lines gets the same id. `--full-index` makes a
+    binary change hash by its full blob ids. A commit with an empty diff gets no id.
+    """
+    patches = _git(runner, "log", "--no-merges", "--no-renames", "--full-index", "-p", "-U0", "--format=commit %H", *revs)
+    ids = _git(runner, "patch-id", "--stable", input=patches)
+    return {commit: patch_id for patch_id, commit in (line.split() for line in ids.splitlines())}
 
 
 def _files_main_would_change(runner: Runner, base_ref: str) -> tuple[str, ...]:
@@ -117,8 +136,16 @@ def sync(runner: Runner, base_ref: str, message: str) -> SyncResult:
     since = synced[-1] if synced else merge_base
     # `=<sha>`: a main commit with an equal patch on staging; `+<sha>`: one without.
     marks = _git(runner, "rev-list", "--cherry-mark", "--right-only", "--no-merges", f"HEAD...{base_ref}", f"^{since}").split()
-    held = tuple(_commit(runner, mark[1:]) for mark in marks if mark[0] == "=")
-    lacking = tuple(_commit(runner, mark[1:]) for mark in marks if mark[0] == "+")
+    held_shas = {mark[1:] for mark in marks if mark[0] == "="}
+    unmatched = [mark[1:] for mark in marks if mark[0] == "+"]
+    if unmatched:
+        # `--cherry-mark` hashes three context lines, so a change staging made beside other lines
+        # misses its twin there. Match the changed lines alone in the same window.
+        staging_ids = set(_zero_context_patch_ids(runner, f"{since}..HEAD").values())
+        main_ids = _zero_context_patch_ids(runner, "--no-walk", *unmatched)
+        held_shas |= {sha for sha in unmatched if sha in main_ids and main_ids[sha] in staging_ids}
+    held = tuple(_commit(runner, mark[1:]) for mark in marks if mark[1:] in held_shas)
+    lacking = tuple(_commit(runner, mark[1:]) for mark in marks if mark[1:] not in held_shas)
     differs = _files_main_would_change(runner, base_ref)
 
     if lacking or merges or differs or not held:
