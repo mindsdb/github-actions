@@ -119,6 +119,14 @@ jobs:
           echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
           echo "Computed version: ${VERSION}"
 
+      - name: Check out the shared release notes script
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: mindsdb/github-actions
+          ref: ${{ job.workflow_sha }}
+          path: .ci-shared
+          persist-credentials: false
+
       - name: Create tag and GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -128,8 +136,16 @@ jobs:
           set -euo pipefail
           git tag "${TAG}"
           git push origin "${TAG}"
+
+          # GitHub refuses a release body over 125,000 characters, so the
+          # generated notes are cut to fit before the release is created.
+          NOTES="${RUNNER_TEMP}/release-notes.md"
+          gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+            -f tag_name="${TAG}" --jq .body \
+            | python3 ".ci-shared/scripts/release_notes.py" > "${NOTES}"
+
           if [ "${PRERELEASE}" = "true" ]; then
-            gh release create "${TAG}" --prerelease --generate-notes --title "${TAG}"
+            gh release create "${TAG}" --prerelease --notes-file "${NOTES}" --title "${TAG}"
           else
-            gh release create "${TAG}" --generate-notes --title "${TAG}"
+            gh release create "${TAG}" --notes-file "${NOTES}" --title "${TAG}"
           fi
