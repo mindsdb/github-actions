@@ -13,12 +13,18 @@ the action's own shell, from the anchor's parameters through the `Deploys:`
 link loop, with GitHub stubbed, and read what the action hands the writer.
 
 The wait for Argo CD's report reads the commit status with the status token,
-not the pull-request token, and a refused read names its HTTP code. Those tests
-run the action's wait loop against a stubbed `curl`.
+not the pull-request token, and a refused read names its HTTP code. The wait
+also ends early, with the `obsolete` output set to "true", when the PR closes,
+loses its `deploy` label in any case, or Argo CD already reported the rollout
+on any head the PR moved to during the wait. A failed read never ends it early.
+Those tests run the action's wait loop against a stubbed `curl` that answers
+per token, path, and poll.
 """
 
+import json
 import os
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -226,55 +232,348 @@ def test_the_status_is_set_only_on_a_push_and_waited_on_either_way():
     assert "argocd app" not in RUN
 
 
-WAIT_START = 'echo "Waiting for commit status argocd/pr-env'
+GH_API_START = "gh_api() {"
+GH_API_END = "\n\n# ECR image-existence guard."
+WAIT_START = "wait_obsolete_reason() {"
+MAX_POLLS = 3
 
-# GitHub answers the status read for the status token alone, as it does when the
-# pull-request token lacks the commit-status permission.
-CURL_STUB = r"""
-curl() {
-  local out="" auth=""
-  while [ $# -gt 0 ]; do
-    case "$1" in
-      -o) out="$2"; shift ;;
-      -H) case "$2" in Authorization:*) auth="$2" ;; esac; shift ;;
+PR_PATH = "/repos/mindsdb/repo/pulls/7"
+OWN_STATUS_PATH = "/repos/mindsdb/repo/commits/head/status"
+MID_STATUS_PATH = "/repos/mindsdb/repo/commits/mid-head/status"
+NEW_STATUS_PATH = "/repos/mindsdb/repo/commits/new-head/status"
+PR_TOKEN = "pull-request-token"
+STATUS_TOKEN = "status-token"
+
+# A stubbed GitHub API. Each (token, path) pair answers from the files under
+# $API_DIR/<token><path>/: one file per poll, and `last` for every later poll.
+# A pair with no files answers 403, as GitHub does for a token that may not read
+# the resource. `curl -f` turns an error code into exit 22 with no body, `-o`
+# writes the body to a file, and `-w` prints the code. The stubbed `sleep` counts
+# polls and ends a wait that is still going after MAX_POLLS with exit 99.
+CURL_STUB = rf"""
+POLL=0
+sleep() {{
+  POLL=$((POLL + 1))
+  if [ "$POLL" -ge {MAX_POLLS} ]; then echo "test: still waiting after $POLL polls"; exit 99; fi
+}}
+curl() {{
+  local out="" write_code="" fail="" token="" url="" prev="" arg dir file code body
+  for arg in "$@"; do
+    case "$prev" in
+      -o) out="$arg" ;;
+      -w) write_code=1 ;;
     esac
-    shift
+    case "$arg" in
+      -[!-]*f*) fail=1 ;;
+      "Authorization: Bearer "*) token="${{arg#Authorization: Bearer }}" ;;
+      https://api.github.com/*) url="${{arg#https://api.github.com}}" ;;
+    esac
+    prev="$arg"
   done
-  if [ "$auth" = "Authorization: Bearer status-token" ]; then
-    printf '%s' '{"statuses": [{"context": "argocd/pr-env", "state": "success"}]}' > "$out"; printf 200
+  dir="$API_DIR/$token$url"
+  file="$dir/$POLL"
+  [ -f "$file" ] || file="$dir/last"
+  if [ -f "$file" ]; then
+    code="$(head -n 1 "$file")"; body="$(tail -n +2 "$file")"
   else
-    printf '%s' '{"message": "Resource not accessible by personal access token"}' > "$out"; printf 403
+    code=403; body='{{"message": "Resource not accessible by personal access token"}}'
   fi
-}
-sleep() { :; }
+  if [ -n "$fail" ] && [ "$code" -ge 400 ]; then return 22; fi
+  if [ -n "$out" ]; then printf '%s' "$body" > "$out"; else printf '%s' "$body"; fi
+  if [ -n "$write_code" ]; then printf '%s' "$code"; fi
+}}
 """
 
 
-def wait_for_argocd(status_token: str, tmp_path: Path) -> subprocess.CompletedProcess[str]:
-    """Run the action's wait loop once (WAIT_TIMEOUT=0) with the given status token."""
-    script = "\n".join(["set -euo pipefail", CURL_STUB, RUN[RUN.index(WAIT_START):]])
+@dataclass(frozen=True)
+class Reply:
+    """One answer from the stubbed GitHub API."""
+
+    code: int
+    body: str
+
+
+def pr_reply(*, state: str = "open", head: str = "head", labels: tuple[str, ...] = ("deploy",)) -> Reply:
+    return Reply(200, json.dumps({"state": state, "head": {"sha": head}, "labels": [{"name": name} for name in labels]}))
+
+
+def status_reply(state: str | None) -> Reply:
+    statuses = [{"context": "argocd/pr-env", "state": state}] if state else []
+    return Reply(200, json.dumps({"statuses": [{"context": "ci/other", "state": "success"}, *statuses]}))
+
+
+@dataclass(frozen=True)
+class Wait:
+    """How the action's wait ended: exit code, log, and the step's outputs."""
+
+    returncode: int
+    stdout: str
+    outputs: str
+
+
+def wait_for_argocd(
+    tmp_path: Path,
+    replies: dict[tuple[str, str], list[Reply]],
+    *,
+    status_token: str = STATUS_TOKEN,
+    wait_timeout: int = 0,
+) -> Wait:
+    """Run the action's wait loop against a stubbed GitHub.
+
+    `replies` maps a (token, path) pair to its answers, one per poll; the last
+    answer repeats. With wait_timeout=0 the loop polls once and then reports
+    the deadline.
+    """
+    api_dir = tmp_path / "api"
+    for (token, path), answers in replies.items():
+        directory = api_dir / f"{token}{path}"
+        directory.mkdir(parents=True)
+        for name, reply in [*enumerate(answers), ("last", answers[-1])]:
+            (directory / str(name)).write_text(f"{reply.code}\n{reply.body}", encoding="utf-8")
+    outputs = tmp_path / "github-output"
+    outputs.write_text("", encoding="utf-8")
+    script = "\n".join(["set -euo pipefail", CURL_STUB, run_slice(GH_API_START, GH_API_END), RUN[RUN.index(WAIT_START) :]])
     env = {
         **os.environ,
+        "API_DIR": str(api_dir),
         "OWN_REPO": "mindsdb/repo",
         "OWN_HEAD_SHA": "head",
+        "PR_NUMBER": "7",
         "PARENT_APP": "pr-repo-7",
         "STATUS_URL": "https://argo.example/applications/pr-repo-7",
-        "WAIT_TIMEOUT": "0",
-        "GH_TOKEN": "pull-request-token",
+        "WAIT_TIMEOUT": str(wait_timeout),
+        "GH_TOKEN": PR_TOKEN,
         "STATUS_TOKEN": status_token,
         "RUNNER_TEMP": str(tmp_path),
+        "GITHUB_OUTPUT": str(outputs),
     }
-    return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+    run = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+    return Wait(run.returncode, run.stdout + run.stderr, outputs.read_text(encoding="utf-8"))
+
+
+def test_the_action_exposes_the_deploy_steps_obsolete_output():
+    assert ACTION["outputs"]["obsolete"]["value"] == "${{ steps.deploy.outputs.obsolete }}"
+    assert [step.get("id") for step in ACTION["runs"]["steps"] if "run" in step] == ["deploy"]
 
 
 class TestWaitingForArgocd:
     def test_reads_the_status_with_the_status_token(self, tmp_path):
-        run = wait_for_argocd("status-token", tmp_path)
-        assert run.returncode == 0, run.stdout + run.stderr
-        assert "Argo CD deployed pr-repo-7 from head." in run.stdout
+        wait = wait_for_argocd(tmp_path, {(PR_TOKEN, PR_PATH): [pr_reply()], (STATUS_TOKEN, OWN_STATUS_PATH): [status_reply("success")]})
+        assert wait.returncode == 0, wait.stdout
+        assert "Argo CD deployed pr-repo-7 from head." in wait.stdout
+        assert wait.outputs == "obsolete=false\n"
 
     def test_a_refused_read_names_its_http_code(self, tmp_path):
-        run = wait_for_argocd("pull-request-token", tmp_path)
-        assert run.returncode == 1
-        assert "::warning::Reading the argocd/pr-env status on head returned HTTP 403." in run.stdout
-        assert "within 0s (the last status read returned HTTP 403)" in run.stdout
+        wait = wait_for_argocd(
+            tmp_path,
+            {(PR_TOKEN, PR_PATH): [pr_reply()], (STATUS_TOKEN, OWN_STATUS_PATH): [status_reply("success")]},
+            status_token=PR_TOKEN,
+        )
+        assert wait.returncode == 1
+        assert "::warning::Reading the argocd/pr-env status on head returned HTTP 403." in wait.stdout
+        assert "within 0s (the last status read returned HTTP 403)" in wait.stdout
+        assert wait.outputs == ""
+
+    @pytest.mark.parametrize("state", ["failure", "error"])
+    def test_a_failed_sync_on_the_head_fails_the_step(self, tmp_path, state):
+        wait = wait_for_argocd(tmp_path, {(PR_TOKEN, PR_PATH): [pr_reply()], (STATUS_TOKEN, OWN_STATUS_PATH): [status_reply(state)]})
+        assert wait.returncode == 1
+        assert f"::error::Argo CD reported {state} for pr-repo-7" in wait.stdout
+        assert wait.outputs == ""
+
+
+class TestStoppingAnObsoleteWait:
+    """The wait ends with obsolete=true and exit 0 once it can no longer succeed."""
+
+    def test_a_closed_pr_stops_the_wait(self, tmp_path):
+        wait = wait_for_argocd(
+            tmp_path,
+            {(PR_TOKEN, PR_PATH): [pr_reply(state="closed")], (STATUS_TOKEN, OWN_STATUS_PATH): [status_reply("pending")]},
+            wait_timeout=1800,
+        )
+        assert wait.returncode == 0, wait.stdout
+        assert wait.outputs == "obsolete=true\n"
+        assert (
+            "::notice::Stopped waiting: mindsdb/repo#7 is closed or lost its deploy label, so Argo CD deletes "
+            "pr-repo-7.\n"
+        ) in wait.stdout
+
+    def test_a_removed_deploy_label_stops_the_wait(self, tmp_path):
+        wait = wait_for_argocd(
+            tmp_path,
+            {
+                (PR_TOKEN, PR_PATH): [pr_reply(labels=("argocd-envs:main",))],
+                (STATUS_TOKEN, OWN_STATUS_PATH): [status_reply("pending")],
+            },
+            wait_timeout=1800,
+        )
+        assert wait.returncode == 0, wait.stdout
+        assert wait.outputs == "obsolete=true\n"
+        assert "is closed or lost its deploy label" in wait.stdout
+
+    def test_a_label_removed_mid_wait_stops_it_at_the_next_poll(self, tmp_path):
+        wait = wait_for_argocd(
+            tmp_path,
+            {
+                (PR_TOKEN, PR_PATH): [pr_reply(), pr_reply(labels=())],
+                (STATUS_TOKEN, OWN_STATUS_PATH): [status_reply("pending")],
+            },
+            wait_timeout=1800,
+        )
+        assert wait.returncode == 0, wait.stdout
+        assert wait.outputs == "obsolete=true\n"
+
+    def test_the_pr_check_comes_before_a_success_on_the_old_head(self, tmp_path):
+        # Argo CD finishes the running sync before it handles the deletion, so the
+        # head can turn green after the label went. The environment is going away.
+        wait = wait_for_argocd(
+            tmp_path,
+            {(PR_TOKEN, PR_PATH): [pr_reply(labels=())], (STATUS_TOKEN, OWN_STATUS_PATH): [status_reply("success")]},
+        )
+        assert wait.returncode == 0, wait.stdout
+        assert wait.outputs == "obsolete=true\n"
+        assert "Argo CD deployed" not in wait.stdout
+
+    @pytest.mark.parametrize("label", ["Deploy", "DEPLOY"])
+    def test_the_deploy_label_matches_in_any_case(self, tmp_path, label):
+        wait = wait_for_argocd(
+            tmp_path,
+            {(PR_TOKEN, PR_PATH): [pr_reply(labels=(label,))], (STATUS_TOKEN, OWN_STATUS_PATH): [status_reply("success")]},
+        )
+        assert wait.returncode == 0, wait.stdout
+        assert wait.outputs == "obsolete=false\n"
+
+    @pytest.mark.parametrize("state", ["success", "failure", "error"])
+    def test_a_report_on_the_new_head_stops_the_wait(self, tmp_path, state):
+        # After a push, Argo CD posts this rollout's result on the new head.
+        wait = wait_for_argocd(
+            tmp_path,
+            {
+                (PR_TOKEN, PR_PATH): [pr_reply(head="new-head")],
+                (STATUS_TOKEN, OWN_STATUS_PATH): [status_reply("pending")],
+                (STATUS_TOKEN, NEW_STATUS_PATH): [status_reply(state)],
+            },
+            wait_timeout=1800,
+        )
+        assert wait.returncode == 0, wait.stdout
+        assert wait.outputs == "obsolete=true\n"
+        assert (
+            f"::notice::Stopped waiting: mindsdb/repo#7 moved to new-head, and Argo CD already reported {state} "
+            "there for this rollout. The environment keeps that result until the run for the new head deploys it.\n"
+        ) in wait.stdout
+
+    def test_a_report_on_a_head_the_pr_moved_past_stops_the_wait(self, tmp_path):
+        # Two pushes: Argo CD posts this rollout's result on the first new head,
+        # and the PR moves to a second one before the wait reads it. The second
+        # head stays empty, because its deploy waits for this job.
+        wait = wait_for_argocd(
+            tmp_path,
+            {
+                (PR_TOKEN, PR_PATH): [pr_reply(head="mid-head"), pr_reply(head="new-head")],
+                (STATUS_TOKEN, OWN_STATUS_PATH): [status_reply("pending")],
+                (STATUS_TOKEN, MID_STATUS_PATH): [status_reply(None), status_reply("success")],
+                (STATUS_TOKEN, NEW_STATUS_PATH): [status_reply(None)],
+            },
+            wait_timeout=1800,
+        )
+        assert wait.returncode == 0, wait.stdout
+        assert wait.outputs == "obsolete=true\n"
+        assert (
+            "::notice::Stopped waiting: mindsdb/repo#7 moved to mid-head, and Argo CD already reported success "
+            "there for this rollout."
+        ) in wait.stdout
+
+    def test_a_failed_read_on_one_moved_head_still_reads_the_others(self, tmp_path):
+        wait = wait_for_argocd(
+            tmp_path,
+            {
+                (PR_TOKEN, PR_PATH): [pr_reply(head="mid-head"), pr_reply(head="new-head")],
+                (STATUS_TOKEN, OWN_STATUS_PATH): [status_reply("pending")],
+                (STATUS_TOKEN, MID_STATUS_PATH): [status_reply(None), Reply(502, "Bad Gateway")],
+                (STATUS_TOKEN, NEW_STATUS_PATH): [status_reply("success")],
+            },
+            wait_timeout=1800,
+        )
+        assert wait.returncode == 0, wait.stdout
+        assert wait.outputs == "obsolete=true\n"
+        assert "moved to new-head, and Argo CD already reported success there" in wait.stdout
+
+
+class TestKeepingAWaitThatCanStillSucceed:
+    """The wait goes on whenever it cannot tell that the rollout is obsolete."""
+
+    @pytest.mark.parametrize("state", ["pending", None])
+    def test_a_new_head_without_a_report_keeps_the_wait(self, tmp_path, state):
+        # The new head's deploy waits for this job, so the next report there is this rollout's.
+        wait = wait_for_argocd(
+            tmp_path,
+            {
+                (PR_TOKEN, PR_PATH): [pr_reply(head="new-head")],
+                (STATUS_TOKEN, OWN_STATUS_PATH): [status_reply("pending")],
+                (STATUS_TOKEN, NEW_STATUS_PATH): [status_reply(state)],
+            },
+            wait_timeout=1800,
+        )
+        assert wait.returncode == 99, wait.stdout
+        assert f"still waiting after {MAX_POLLS} polls" in wait.stdout
+        assert wait.outputs == ""
+
+    def test_a_report_on_the_own_head_after_a_push_ends_the_wait_as_usual(self, tmp_path):
+        # A sync that ends before the ApplicationSet copies the new head reports on this head.
+        wait = wait_for_argocd(
+            tmp_path,
+            {
+                (PR_TOKEN, PR_PATH): [pr_reply(head="new-head")],
+                (STATUS_TOKEN, OWN_STATUS_PATH): [status_reply("success")],
+                (STATUS_TOKEN, NEW_STATUS_PATH): [status_reply(None)],
+            },
+        )
+        assert wait.returncode == 0, wait.stdout
+        assert wait.outputs == "obsolete=false\n"
+        assert "Argo CD deployed pr-repo-7 from head." in wait.stdout
+
+    def test_a_failed_status_read_on_the_new_head_keeps_the_wait(self, tmp_path):
+        wait = wait_for_argocd(
+            tmp_path,
+            {
+                (PR_TOKEN, PR_PATH): [pr_reply(head="new-head")],
+                (STATUS_TOKEN, OWN_STATUS_PATH): [status_reply("pending")],
+                (STATUS_TOKEN, NEW_STATUS_PATH): [Reply(502, "Bad Gateway")],
+            },
+            wait_timeout=1800,
+        )
+        assert wait.returncode == 99, wait.stdout
+        assert wait.outputs == ""
+
+    @pytest.mark.parametrize(
+        "failed_read",
+        [
+            Reply(502, "Bad Gateway"),
+            Reply(200, "<html>unicorn</html>"),
+            Reply(200, '{"state": "open", "head": {"sha": "x"}}'),
+            Reply(200, "{}"),
+            Reply(200, "null"),
+        ],
+        ids=["http-error", "not-json", "no-labels", "empty-object", "null"],
+    )
+    def test_a_failed_pr_read_keeps_the_wait(self, tmp_path, failed_read):
+        wait = wait_for_argocd(
+            tmp_path,
+            {
+                (PR_TOKEN, PR_PATH): [failed_read],
+                (STATUS_TOKEN, OWN_STATUS_PATH): [status_reply("pending"), status_reply("success")],
+            },
+            wait_timeout=1800,
+        )
+        assert wait.returncode == 0, wait.stdout
+        assert "Argo CD deployed pr-repo-7 from head." in wait.stdout
+        assert wait.outputs == "obsolete=false\n"
+
+    def test_a_failed_pr_read_still_reaches_the_deadline(self, tmp_path):
+        wait = wait_for_argocd(
+            tmp_path,
+            {(PR_TOKEN, PR_PATH): [Reply(502, "Bad Gateway")], (STATUS_TOKEN, OWN_STATUS_PATH): [status_reply("pending")]},
+        )
+        assert wait.returncode == 1
+        assert "::error::Argo CD has not reported on head within 0s" in wait.stdout
+        assert wait.outputs == ""

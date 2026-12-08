@@ -62,6 +62,28 @@
 # reads the status with `status-token`, the token that set it. The calling
 # job's `timeout-minutes` must exceed `wait-timeout`, or the job is cancelled
 # before the step can report why it stopped waiting.
+#
+# The wait ends early, with the `obsolete` output set to "true" and exit 0,
+# once it can no longer succeed. On every poll it reads the PR with
+# `gh-token` and stops when the PR is closed or has lost its `deploy` label
+# (in any case), because Argo CD then deletes the environment. It also stops
+# when Argo CD already reported success, failure, or error for argocd/pr-env
+# on a head the PR moved to during the wait. The ApplicationSet copies the
+# PR's current head into the parent's annotation on each pass, about once a
+# minute, and the notifications controller posts on the annotated head. After
+# a push, the report for this rollout therefore lands on the new head once the
+# ApplicationSet has copied that head; a sync that ends before the copy still
+# reports on this head, and the status read below picks it up. A second push
+# can move the PR on before the wait reads the report on the first new head,
+# so the wait remembers every head the PR moved to and reads each one on
+# every poll. A pending or missing status on those heads keeps the wait
+# going: the caller's per-PR lock holds their deploys until this job ends, so
+# the next report there still belongs to this rollout, and leaving earlier
+# would let a new head's deploy read this rollout's result as its own. A
+# failed PR read or status read also keeps the wait going. Ending the wait
+# changes nothing in Argo CD; the caller skips the steps that would use the
+# environment.
+#
 # Nothing here talks to Argo CD, so this runs on ubuntu-latest.
 #
 # A re-run of the same commit with nothing changed pushes nothing and reads
@@ -119,6 +141,15 @@ inputs:
     required: false
     default: "1800"
 
+outputs:
+  obsolete:
+    description: >-
+      "true" when the wait stopped early because the PR closed, lost its deploy
+      label, or Argo CD already reported this rollout on a head the PR moved to
+      during the wait. "false" when Argo CD reported success on the head this
+      run deploys. Empty when the step failed.
+    value: ${{ steps.deploy.outputs.obsolete }}
+
 runs:
   using: composite
   steps:
@@ -130,7 +161,8 @@ runs:
         path: argocd-state
         persist-credentials: true
 
-    - shell: bash
+    - id: deploy
+      shell: bash
       env:
         GH_TOKEN: ${{ inputs.gh-token }}
         STATUS_TOKEN: ${{ inputs.status-token }}
@@ -537,10 +569,55 @@ runs:
         # token that set the pending status: GH_TOKEN may read pull requests
         # without the commit-status permission. A refused read is logged with
         # its HTTP code, because it would otherwise look like no report yet.
+        #
+        # Each poll first asks whether the wait can still succeed (see the
+        # header). wait_obsolete_reason prints why it cannot, or nothing. A
+        # failed or unreadable PR or status read prints nothing, so the loop
+        # keeps waiting. The PR read asks for a closed state, not for any
+        # state other than open, so a body without `state` or `labels` fails
+        # in jq instead of reading as a closed PR. Every head the PR moved to
+        # during the wait goes into $moved_heads, a file because the function
+        # runs in a command substitution, and each one's status is read on
+        # every poll. A failed status read on one of them moves on to the next.
+        wait_obsolete_reason() {
+          local pr live_head moved live_state
+          pr="$(gh_api "/repos/$OWN_REPO/pulls/$PR_NUMBER")" || return 0
+          live_head="$(jq -r '
+            if .state == "closed" or all(.labels[]; (.name | ascii_downcase) != "deploy") then "gone"
+            else .head.sha // "" end' <<<"$pr" 2>/dev/null)" || return 0
+          if [ "$live_head" = gone ]; then
+            echo "${OWN_REPO}#${PR_NUMBER} is closed or lost its deploy label, so Argo CD deletes ${PARENT_APP}."
+            return 0
+          fi
+          if [ -n "$live_head" ] && [ "$live_head" != "$OWN_HEAD_SHA" ] && ! grep -qxF "$live_head" "$moved_heads"; then
+            echo "$live_head" >> "$moved_heads"
+          fi
+          while read -r moved; do
+            live_state="$(curl -sf -H "Authorization: Bearer $STATUS_TOKEN" \
+                            -H "Accept: application/vnd.github+json" \
+                            "https://api.github.com/repos/$OWN_REPO/commits/$moved/status" |
+                          jq -r '.statuses[] | select(.context == "argocd/pr-env") | .state' 2>/dev/null)" || continue
+            case "$live_state" in
+              success|failure|error)
+                echo "${OWN_REPO}#${PR_NUMBER} moved to ${moved}, and Argo CD already reported ${live_state} there for this rollout. The environment keeps that result until the run for the new head deploys it."
+                return 0
+                ;;
+            esac
+          done < "$moved_heads"
+          return 0
+        }
         echo "Waiting for commit status argocd/pr-env on ${OWN_HEAD_SHA} (up to ${WAIT_TIMEOUT}s): ${STATUS_URL}"
         status_out="${RUNNER_TEMP:-/tmp}/argocd-pr-env-status.json"
+        moved_heads="${RUNNER_TEMP:-/tmp}/argocd-pr-env-moved-heads"
+        : > "$moved_heads"
         deadline=$(( $(date +%s) + WAIT_TIMEOUT ))
         while :; do
+          reason="$(wait_obsolete_reason)"
+          if [ -n "$reason" ]; then
+            echo "::notice::Stopped waiting: ${reason}"
+            echo "obsolete=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           code="$(curl -sS -o "$status_out" -w '%{http_code}' \
                     -H "Authorization: Bearer $STATUS_TOKEN" \
                     -H "Accept: application/vnd.github+json" \
@@ -554,6 +631,7 @@ runs:
           case "$state" in
             success)
               echo "Argo CD deployed ${PARENT_APP} from ${OWN_HEAD_SHA}."
+              echo "obsolete=false" >> "$GITHUB_OUTPUT"
               exit 0
               ;;
             failure|error)

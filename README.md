@@ -500,12 +500,42 @@ in a reviewed PR to argocd-state).
 A re-run of the same commit pushes nothing and reads the status Argo CD last
 set. To deploy again, push a commit.
 
+The wait ends early when it can no longer succeed. On every poll, the action
+reads the PR with `gh-token`. The wait stops when the PR is closed or has lost
+its `deploy` label (the label matches in any case), because Argo CD then
+deletes the environment. The wait also stops when Argo CD already reported
+success, failure, or error for `argocd/pr-env` on a head the PR moved to during
+the wait. After a push, the ApplicationSet copies the new head into the
+parent's annotation within about a minute, and from then on Argo CD reports the
+running rollout on the new head. A sync that ends before that copy reports on
+the old head, where the wait reads it as usual. A second push can move the PR
+on before the wait reads the report on the first new head, so the wait
+remembers every head the PR moved to and reads each one on every poll. A
+pending or missing status on those heads keeps the wait going, because the
+caller's per-PR lock holds their deploys until this job ends. A failed PR read
+or status read also keeps the wait going. When the wait stops early, the step
+exits 0, sets the `obsolete` output to `true`, and changes nothing in Argo CD.
+When Argo CD reports success on the head this run deploys, `obsolete` is
+`false`. Callers give the step an `id` and skip whatever would use the
+environment when `obsolete` is `true`. The `deploy` label can still go between
+a green wait and the caller's next step, so a caller whose later jobs use the
+environment reads the PR again (open, same head, `deploy` present) before it
+reports the environment as up, as the example's last step does.
+
 ```yaml
   deploy-pr-env:
     runs-on: ubuntu-latest
     # Above the action's 30-minute wait-timeout, so the action reports why it
     # stopped waiting before the job is cancelled.
     timeout-minutes: 35
+    # One rollout per PR at a time. A queued deploy for a newer head waits here,
+    # so the action can tell this rollout's report on the new head from its own.
+    # actionlint 1.7.12 predates `queue`, so callers ignore its
+    # 'unexpected key "queue" for "concurrency" section' message.
+    concurrency:
+      group: ${{ github.workflow_ref }}-deploy-pr-env
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       id-token: write   # the ECR push role
@@ -525,14 +555,65 @@ set. To deploy again, push a commit.
           repositories: argocd-state
           permission-contents: write
       - uses: mindsdb/github-actions/argocd-pr-env-deploy@main
+        id: argocd
         with:
           state-token: ${{ steps.release-train.outputs.token }}
           gh-token: ${{ secrets.GH_PULL_REQUEST_READ_TOKEN }}
+      # Later jobs test the environment only when this step sets deployed=true.
+      - name: Record that the environment is up
+        id: rollout
+        if: steps.argocd.outputs.obsolete != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PULL_REQUEST_READ_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          pr="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER")"
+          if jq -e --arg sha "$HEAD_SHA" '.state == "open" and .head.sha == $sha and
+              any(.labels[]; (.name | ascii_downcase) == "deploy")' <<<"$pr" >/dev/null; then
+            echo "deployed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::PR #${PR_NUMBER} closed, moved past ${HEAD_SHA}, or lost its deploy label during the rollout."
+          fi
 ```
 
 `prune-pr-environments.yml` (hourly) deletes the GitHub Environment and the
 argocd-state file of every PR env whose PR is closed or has lost the `deploy`
 label; a file with a `hostBase` is a customer environment's and is left alone.
+
+### Stale `deploy` labels
+
+`stale-deploy-label.yml` removes `deploy` from every open PR that has been idle
+for `stale-days` (3 by default) and carries no `customer:` label, and it
+comments on the PR. Argo CD then deletes the environment. GitHub starts no
+workflow run for a label event that a workflow's own token causes, so the
+workflow removes the label with the release-train App token when the caller
+passes `RELEASE_APP_PRIVATE_KEY`. That removal starts the calling repository's
+`pull_request` `unlabeled` run, which can mark the environment comment as gone.
+That run is the same one a person's removal starts, so the caller's whole
+`pull_request` workflow runs, tests included. A caller that reuses an earlier
+test result only for the same merge commit tests again when the PR's base has
+moved, as it usually has after days without activity, so each removal can cost a
+full test run. The App token covers only the calling repository, so
+`target-repo` must be the caller itself. A caller that passes no key still
+works: the job removes the label with its own token, logs a notice, and no
+`unlabeled` run starts. The idle comment always uses the job's own token, so it
+starts no `issue_comment` run.
+
+```yaml
+jobs:
+  prune:
+    permissions:
+      pull-requests: write
+      issues: write
+      contents: read
+    uses: mindsdb/github-actions/.github/workflows/stale-deploy-label.yml@main
+    with:
+      target-repo: <owner>/<this repo>
+    # Passes RELEASE_APP_PRIVATE_KEY, so the removal starts the unlabeled run.
+    secrets: inherit
+```
 
 ## PR environment comments
 
