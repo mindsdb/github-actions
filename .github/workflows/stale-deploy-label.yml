@@ -6,6 +6,19 @@
 #
 # PRs carrying a `customer:` label are never stripped; they live until the PR closes.
 #
+# The label is removed with a release-train App token when the caller passes
+# RELEASE_APP_PRIVATE_KEY (`secrets: inherit`). GitHub starts no workflow run
+# for a label event that the job's own token causes, so only the App token's
+# removal starts the calling repository's `pull_request` `unlabeled` run, where
+# that repository can mark the PR environment as gone. That run is the same one
+# a person's removal starts, so the caller's whole `pull_request` workflow runs,
+# tests included. A caller that reuses an earlier test result only for the same
+# merge commit tests again when the PR's base has moved, as it usually has after
+# days without activity, so each removal can cost a full test run. A caller that
+# passes no key keeps the job's own token: the label still goes and Argo CD
+# still deletes the environment, but no `unlabeled` run starts. The idle comment
+# always uses the job's own token, so it starts no `issue_comment` run.
+#
 # Called as a reusable workflow by per-repo scheduled wrappers. See e.g.
 #   auth/.github/workflows/stale-deploy.yml
 #   mindshub_frontend/.github/workflows/stale-deploy.yml
@@ -23,18 +36,44 @@ on:
         type: number
         required: false
         default: 3
+    secrets:
+      RELEASE_APP_PRIVATE_KEY:
+        description: >-
+          The release-train App's private key. With it, the label removal
+          starts the caller's `unlabeled` run. Without it, the job removes the
+          label with its own token, which starts no run.
+        required: false
 
 jobs:
   prune:
     runs-on: ubuntu-latest
     env:
-      GH_TOKEN: ${{ github.token }}
       TARGET_REPO: ${{ inputs.target-repo }}
       STALE_DAYS: ${{ inputs.stale-days }}
+      # "true" or "false" only; the key itself never enters the environment.
+      HAS_APP_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY != '' }}
     steps:
+      # With no `owner`, the token covers only the calling repository, which is
+      # every wrapper's target-repo; the job's own token has the same scope.
+      - name: Mint an App token, so the removal starts the unlabeled run
+        id: token
+        if: env.HAS_APP_KEY == 'true'
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-pull-requests: write
+
       - name: Strip `deploy` from idle PRs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LABEL_TOKEN: ${{ steps.token.outputs.token || github.token }}
         run: |
           set -euo pipefail
+
+          if [[ "${HAS_APP_KEY}" != true ]]; then
+            echo "::notice::The caller passed no RELEASE_APP_PRIVATE_KEY, so the job removes labels with its own token and GitHub starts no unlabeled run for the removal."
+          fi
 
           # Cross-platform `date` cutoff. ubuntu-latest is Linux, so
           # `date -u -d` is GNU coreutils. If this workflow ever moves to macOS
@@ -61,7 +100,7 @@ jobs:
             # a scripted label mutation needs — and the projectCards field
             # currently trips a Projects (classic) deprecation error on the
             # API side. `gh api` bypasses the wrapper entirely.
-            gh api --method DELETE \
+            GH_TOKEN="${LABEL_TOKEN}" gh api --method DELETE \
               "repos/${TARGET_REPO}/issues/${n}/labels/deploy"
             gh api --method POST \
               "repos/${TARGET_REPO}/issues/${n}/comments" \
