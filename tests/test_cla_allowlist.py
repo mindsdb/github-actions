@@ -165,7 +165,7 @@ const octokit = { graphql: async () => ({ repository: { pullRequest: { commits: 
 function __nccwpck_require__(id) { return { context, octokit }; }
 """ + resolver
     invoke = """
-getCommitters().then(people => console.log(JSON.stringify(checkAllowList(people).map(p => p.name))));
+getCommitters().then(people => console.log(JSON.stringify(checkAllowList(people).map(p => [p.name, p.id]))));
 """
     scripts = []
     for name, code in [("base", source), ("head", patched)]:
@@ -180,6 +180,16 @@ getCommitters().then(people => console.log(JSON.stringify(checkAllowList(people)
 @pytest.fixture
 def signer_script(signer_scripts):
     return signer_scripts[1]
+
+
+def required_signers(script, commits, allowlist):
+    """(name, id) of each committer the action asks to sign; it matches signatures by id."""
+    output = subprocess.check_output(["node", script, json.dumps([commits, allowlist])])
+    return [tuple(person) for person in json.loads(output)]
+
+
+# A Git author anyone can create: no linked account, so no ID and no way to sign.
+UNLINKED_CLAUDE = commit_identity(author_name="claude")
 
 
 @pytest.mark.parametrize(("commits", "signers"), [
@@ -198,8 +208,21 @@ def signer_script(signer_scripts):
     ([], []),
 ])
 def test_required_signers(signer_script, commits, signers):
-    output = subprocess.check_output(["node", signer_script, json.dumps([commits, allowlist_default()])])
-    assert json.loads(output) == signers
+    assert [name for name, _ in required_signers(signer_script, commits, allowlist_default())] == signers
+
+
+@pytest.mark.parametrize(("commits", "signers"), [
+    ([UNLINKED_CLAUDE, commit_identity(HUMAN)], [("claude", ""), ("contributor", 12345)]),
+    ([commit_identity(CLAUDE), UNLINKED_CLAUDE, commit_identity(HUMAN)],
+     [("claude", ""), ("contributor", 12345)]),
+    ([UNLINKED_CLAUDE, commit_identity(CLAUDE), commit_identity(HUMAN)],
+     [("claude", ""), ("contributor", 12345)]),
+    ([commit_identity(CLAUDE), UNLINKED_CLAUDE], [("claude", "")]),
+    ([UNLINKED_CLAUDE, commit_identity(CLAUDE)], [("claude", "")]),
+])
+def test_unlinked_claude_namesake_must_sign(signer_script, commits, signers):
+    """Only account 81847 is exempt; a same-name Git author survives deduplication and must sign."""
+    assert required_signers(signer_script, commits, allowlist_default()) == signers
 
 
 @pytest.mark.parametrize(("allowlist", "signers"), [
@@ -209,8 +232,7 @@ def test_required_signers(signer_script, commits, signers):
 ])
 def test_caller_allowlist(signer_script, allowlist, signers):
     commits = [commit_identity(CLAUDE), commit_identity(HUMAN)]
-    output = subprocess.check_output(["node", signer_script, json.dumps([commits, allowlist])])
-    assert json.loads(output) == signers
+    assert [name for name, _ in required_signers(signer_script, commits, allowlist)] == signers
 
 
 def test_wildcard_fails_closed(signer_script):
@@ -223,11 +245,15 @@ def test_wildcard_fails_closed(signer_script):
 @pytest.mark.parametrize(("commits", "signed", "before", "after"), [
     ([commit_identity(CLAUDE)], [], False, False),
     ([commit_identity(CLAUDE), commit_identity(HUMAN)], [], False, False),
-    ([commit_identity(CLAUDE), commit_identity(HUMAN)], ["contributor"], False, True),
-    ([commit_identity(HUMAN)], ["contributor"], True, True),
+    ([commit_identity(CLAUDE), commit_identity(HUMAN)], [HUMAN["databaseId"]], False, True),
+    ([commit_identity(HUMAN)], [HUMAN["databaseId"]], True, True),
+    ([UNLINKED_CLAUDE, commit_identity(HUMAN)], [HUMAN["databaseId"]], False, False),
+    ([commit_identity(CLAUDE), UNLINKED_CLAUDE, commit_identity(HUMAN)], [HUMAN["databaseId"]], False, False),
+    ([UNLINKED_CLAUDE, commit_identity(CLAUDE), commit_identity(HUMAN)], [HUMAN["databaseId"]], False, False),
 ])
 def test_base_and_head_signature_decisions(signer_scripts, commits, signed, before, after):
+    """Signed means every required ID is on file, as the action compares `committer.id === cla.id`."""
     base_allowlist = ",".join(entry for entry in entries() if entry != "claude")
     for script, allowlist, expected in zip(signer_scripts, [base_allowlist, allowlist_default()], [before, after]):
-        result = subprocess.check_output(["node", script, json.dumps([commits, allowlist])])
-        assert set(json.loads(result)).issubset(signed) == expected
+        ids = {person_id for _, person_id in required_signers(script, commits, allowlist)}
+        assert ids.issubset(signed) == expected

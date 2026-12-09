@@ -627,13 +627,16 @@ reads committers rather than pull request authors. `dependabot[bot]` and
 `snyk-bot` is the committer inside it, so such a PR has two committers and the
 human still signs. Claude Code commits as `claude` (GitHub ID 81847). Its
 exemption applies only beside a committer outside the allowlist, who must sign.
-A Claude-only PR stays blocked until a human adds a commit and signs.
+A Claude-only PR stays blocked until a human adds a commit and signs. It
+matches the account ID, not the name, so an unlinked Git author named `claude`
+still has to sign.
 Both `snyk-bot` and `claude` have ordinary GitHub logins without a `[bot]` suffix. `github-actions[bot]`
 needs no entry: the action already filters user id 41898282 in `graphql.ts`.
 
 The workflow adapts the pinned action's allowlist filter to use its own signer
 list. The action keeps the first identity for each name across the first 100
-commits, then removes the GitHub Actions bot. Both the Claude exemption and
+commits, then removes the GitHub Actions bot. The linked Claude account is kept
+apart from any namesake there. Both the Claude exemption and
 signature check use that list. Closing a PR still goes straight to the
 action's conversation-locking path.
 

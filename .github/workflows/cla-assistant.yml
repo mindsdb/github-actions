@@ -69,6 +69,8 @@
 # Claude Code commits as `claude` (GitHub ID 81847), but a person drives it.
 # Exempt it only beside a committer outside the allowlist, who must sign.
 # A Claude-only PR stays blocked until a human adds a commit and signs.
+# The exemption matches the account ID, not the name: any Git author can call
+# themselves `claude`, and an unlinked one still has to sign.
 # Both `claude` and
 # `snyk-bot` have no `[bot]` suffix. GitHub reserves that
 # suffix for the account it mints alongside a GitHub App; Snyk commits from an
@@ -195,6 +197,11 @@ jobs:
 
       # Upstream is archived. Adapt its allowlist at the point where it already
       # has the resolved, deduplicated, bot-filtered committers for this check.
+      #
+      # Upstream deduplicates and allowlists by name alone, and an unlinked Git
+      # author can take any name. So the linked Claude account (ID 81847) is
+      # kept apart from a namesake during deduplication, and only that account
+      # is exempt. An unlinked `claude` has no ID, so it can never sign.
       - name: Apply conditional Claude exemption
         if: github.event.action != 'closed'
         shell: python
@@ -203,17 +210,26 @@ jobs:
 
           bundle = Path("cla-assistant/dist/index.js")
           source = bundle.read_text()
-          anchor = "    return committersAfterAllowListCheck;"
-          if source.count(anchor) != 1:
-              raise SystemExit("Pinned CLA Assistant allowlist function has changed")
-          source = source.replace(anchor, """
+          patches = {
+              """if (committers.length === 0 || committers.map((c) => {
+                              return c.name;
+                          }).indexOf(user.name) < 0) {""":
+              """if (!committers.some(c => c.name === user.name && (c.id === 81847) === (user.id === 81847))) {""",
+              "    return committersAfterAllowListCheck;": """
               if (input.getAllowListItem().includes('*')) {
                   throw new Error('Allowlist entries must be exact logins');
               }
-              if (!committersAfterAllowListCheck.some(person => person.name)) {
-                  return committers.filter(person => person && (person.name === 'claude' || committersAfterAllowListCheck.includes(person)));
+              const required = committers.filter(person => person && (committersAfterAllowListCheck.includes(person) || (person.name === 'claude' && person.id !== 81847)));
+              if (!required.some(person => person.name)) {
+                  return committers.filter(person => person && (person.id === 81847 || required.includes(person)));
               }
-          """ + anchor)
+              return required;
+          """,
+          }
+          for anchor, replacement in patches.items():
+              if source.count(anchor) != 1:
+                  raise SystemExit("Pinned CLA Assistant committer handling has changed")
+              source = source.replace(anchor, replacement)
           bundle.write_text(source)
 
       - name: "CLA Assistant"
