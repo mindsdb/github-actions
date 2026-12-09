@@ -297,8 +297,8 @@ def pr_reply(*, state: str = "open", head: str = "head", labels: tuple[str, ...]
     return Reply(200, json.dumps({"state": state, "head": {"sha": head}, "labels": [{"name": name} for name in labels]}))
 
 
-def status_reply(state: str | None) -> Reply:
-    statuses = [{"context": "argocd/pr-env", "state": state}] if state else []
+def status_reply(state: str | None, description: str | None = None) -> Reply:
+    statuses = [{"context": "argocd/pr-env", "state": state, "description": description}] if state else []
     return Reply(200, json.dumps({"statuses": [{"context": "ci/other", "state": "success"}, *statuses]}))
 
 
@@ -378,8 +378,18 @@ class TestWaitingForArgocd:
     def test_a_failed_sync_on_the_head_fails_the_step(self, tmp_path, state):
         wait = wait_for_argocd(tmp_path, {(PR_TOKEN, PR_PATH): [pr_reply()], (STATUS_TOKEN, OWN_STATUS_PATH): [status_reply(state)]})
         assert wait.returncode == 1
-        assert f"::error::Argo CD reported {state} for pr-repo-7" in wait.stdout
+        assert f"::error::Argo CD reported {state} for pr-repo-7: the parent's sync failed or timed out." in wait.stdout
         assert wait.outputs == ""
+
+    def test_a_failed_sync_prints_what_argocd_said(self, tmp_path):
+        said = status_reply("failure", "Not healthy: auth Progressing")
+        wait = wait_for_argocd(tmp_path, {(PR_TOKEN, PR_PATH): [pr_reply()], (STATUS_TOKEN, OWN_STATUS_PATH): [said]})
+        assert wait.returncode == 1
+        assert "::error::Argo CD reported failure for pr-repo-7: Not healthy: auth Progressing." in wait.stdout
+
+    def test_the_default_wait_outlasts_argocds_sync_timeout(self):
+        # controller.sync.timeout.seconds in Kubernetes-Foundational-Services' argo-cd chart.
+        assert int(ACTION["inputs"]["wait-timeout"]["default"]) > 3600
 
 
 class TestStoppingAnObsoleteWait:

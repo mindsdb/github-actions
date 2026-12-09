@@ -525,9 +525,9 @@ reports the environment as up, as the example's last step does.
 ```yaml
   deploy-pr-env:
     runs-on: ubuntu-latest
-    # Above the action's 30-minute wait-timeout, so the action reports why it
+    # Above the action's 65-minute wait-timeout, so the action reports why it
     # stopped waiting before the job is cancelled.
-    timeout-minutes: 35
+    timeout-minutes: 70
     # One rollout per PR at a time. A queued deploy for a newer head waits here,
     # so the action can tell this rollout's report on the new head from its own.
     # actionlint 1.7.12 predates `queue`, so callers ignore its
