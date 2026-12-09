@@ -646,7 +646,7 @@ release pipeline and read `tag` / `version` from its outputs:
 ```yaml
   auto-release:
     permissions:
-      contents: write                   # tag push + release creation
+      contents: write                   # tag + release creation
     uses: mindsdb/github-actions/.github/workflows/calver-release.yml@<sha> # v1
     with:
       calver-major: "2"                 # per-repo constant
