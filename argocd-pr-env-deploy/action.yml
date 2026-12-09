@@ -57,7 +57,7 @@
 # notifications controller flips the status to success once the parent has
 # synced and every child is healthy, or to failure when the sync fails or
 # times out (Kubernetes-Foundational-Services, argo-cd chart). The step waits
-# on the status (`wait-timeout`, 30m default) so the job stays open until the
+# on the status (`wait-timeout`, 65m default) so the job stays open until the
 # env is actually up, and the integration tests after it run against it. It
 # reads the status with `status-token`, the token that set it. The calling
 # job's `timeout-minutes` must exceed `wait-timeout`, or the job is cancelled
@@ -135,11 +135,11 @@ inputs:
   wait-timeout:
     description: >-
       Seconds to wait for Argo CD to report the env Synced+Healthy before
-      failing. Covers a cold env's image pulls and migrations, so lower it only
-      if you know this repo's envs come up faster. Argo CD itself fails a sync
-      after 30 minutes.
+      failing. Argo CD itself fails a sync after 60 minutes and reports that
+      about a minute later; a shorter wait ends before that report, without
+      the names of the children that are not Healthy.
     required: false
-    default: "1800"
+    default: "3900"
 
 outputs:
   obsolete:
@@ -564,8 +564,9 @@ runs:
 
         # Wait for Argo CD's report on the head commit: success once the
         # parent has synced and every child is Healthy, failure when the sync
-        # failed or timed out. Argo CD's own sync timeout is 30 minutes, so
-        # the wait ends one way or the other. The read uses STATUS_TOKEN, the
+        # failed or timed out. Argo CD's own sync timeout is 60 minutes, so
+        # the wait ends one way or the other, and a failure's description
+        # names the children that are not Healthy. The read uses STATUS_TOKEN, the
         # token that set the pending status: GH_TOKEN may read pull requests
         # without the commit-status permission. A refused read is logged with
         # its HTTP code, because it would otherwise look like no report yet.
@@ -635,7 +636,9 @@ runs:
               exit 0
               ;;
             failure|error)
-              echo "::error::Argo CD reported ${state} for ${PARENT_APP}: the parent's sync failed or timed out. The parent and each child's state: ${STATUS_URL}"
+              said="$(jq -r '.statuses[] | select(.context == "argocd/pr-env") | .description // ""' "$status_out" || true)"
+              [ -n "$said" ] || said="the parent's sync failed or timed out"
+              echo "::error::Argo CD reported ${state} for ${PARENT_APP}: ${said}. The parent and each child's state: ${STATUS_URL}"
               exit 1
               ;;
           esac
