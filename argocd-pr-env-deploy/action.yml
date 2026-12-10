@@ -125,13 +125,6 @@ inputs:
     description: The Argo CD that deploys the environment, for the status link.
     required: false
     default: https://argo.dev.mindsdb.com
-  stacks-dispatch-token:
-    description: >-
-      Token used to dispatch mindshub_services' pr-env-stacks.yml for this env
-      (needs `actions: write` there). Defaults to gh-token. The dispatch is
-      best-effort: on failure the reconciler's schedule picks the env up.
-    required: false
-    default: ""
   wait-timeout:
     description: >-
       Seconds to wait for Argo CD to report the env Synced+Healthy before
@@ -168,7 +161,6 @@ runs:
         STATUS_TOKEN: ${{ inputs.status-token }}
         STATE_BRANCH: ${{ inputs.state-branch }}
         ARGOCD_URL: ${{ inputs.argocd-url }}
-        STACKS_DISPATCH_TOKEN: ${{ inputs.stacks-dispatch-token || inputs.gh-token }}
         WAIT_TIMEOUT: ${{ inputs.wait-timeout }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
@@ -540,26 +532,6 @@ runs:
                 --data @- >/dev/null
         else
           echo "Nothing pushed: reading the status Argo CD last set for ${OWN_HEAD_SHA}."
-        fi
-
-        # The env's mindshub_services SAM stack is not an ArgoCD child: the
-        # pr-env-stacks workflow in mindsdb/mindshub_services deploys it from
-        # revisions.mindshub_services (just written). Dispatch it for this
-        # env now so the stack builds while the env rolls out, instead of on
-        # that workflow's next scheduled run. Best-effort: a refused dispatch
-        # (token without actions:write, or the workflow not yet on that
-        # repo's default branch) is a warning, and the schedule catches up.
-        # mindshub_services' own CI calls the workflow directly, so skip it.
-        if [ "$OWN_SHORT" != "mindshub_services" ]; then
-          if jq -n --arg only "$PARENT_APP" '{ref: "main", inputs: {only: $only}}' \
-              | curl -sfX POST -H "Authorization: Bearer $STACKS_DISPATCH_TOKEN" \
-                  -H "Accept: application/vnd.github+json" \
-                  "https://api.github.com/repos/mindsdb/mindshub_services/actions/workflows/pr-env-stacks.yml/dispatches" \
-                  --data @- >/dev/null; then
-            echo "Dispatched mindshub_services pr-env-stacks.yml for ${PARENT_APP}."
-          else
-            echo "::warning::Could not dispatch mindshub_services/pr-env-stacks.yml for ${PARENT_APP}; its schedule will deploy the stack within ~10 minutes."
-          fi
         fi
 
         # Wait for Argo CD's report on the head commit: success once the
