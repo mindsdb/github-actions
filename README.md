@@ -650,7 +650,7 @@ release pipeline and read `tag` / `version` from its outputs:
     uses: mindsdb/github-actions/.github/workflows/calver-release.yml@<sha> # v1
     with:
       calver-major: "2"                 # per-repo constant
-      runs-on: mdb-dev                  # optional, defaults to ubuntu-latest
+      runs-on: ubuntu-24.04             # optional, defaults to ubuntu-latest
 
   build:
     needs: auto-release

@@ -1,12 +1,3 @@
-# actionlint needs to be told about self-hosted runner labels, or every
-# `runs-on:` referring to one is an error and the real findings drown in noise.
-#
-#   mdb-dev, mdb-prod  the org's self-hosted runner pools
-self-hosted-runner:
-  labels:
-    - mdb-dev
-    - mdb-prod
-
 # The reusables check their own scripts and composite out at `job.workflow_sha`,
 # the commit of the workflow file that defines the running job. That is what makes
 # a consumer's `@<sha>` pin mean anything, because pinning the workflow while its

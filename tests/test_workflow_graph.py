@@ -40,7 +40,7 @@ def caller(job_permissions: dict | None = None, *, workflow_permissions: dict | 
 
 
 def callee(job_permissions: dict | None = None, *, workflow_permissions: dict | None = None) -> dict:
-    job: dict = {"runs-on": "mdb-dev", "steps": [{"run": "true"}]}
+    job: dict = {"runs-on": "ubuntu-latest", "steps": [{"run": "true"}]}
     if job_permissions is not None:
         job["permissions"] = job_permissions
     body: dict = {"on": {"workflow_call": None}, "jobs": {"work": job}}
@@ -287,12 +287,12 @@ class TestTheIncident:
                 "on": {"workflow_call": None},
                 "jobs": {
                     "detect": {
-                        "runs-on": "mdb-dev",
+                        "runs-on": "ubuntu-latest",
                         "permissions": {"contents": "read", "pull-requests": "read"},
                         "steps": [{"run": "true"}],
                     },
                     "plan": {
-                        "runs-on": "mdb-dev",
+                        "runs-on": "ubuntu-latest",
                         "permissions": {"contents": "read", "pull-requests": "write"},
                         "steps": [{"run": "true"}],
                     },
@@ -353,8 +353,8 @@ class TestTheIncident:
             {
                 "on": {"workflow_call": None},
                 "jobs": {
-                    "detect": {"runs-on": "mdb-dev", "steps": [{"run": "true"}]},
-                    "plan": {"runs-on": "mdb-dev", "steps": [{"run": "true"}]},
+                    "detect": {"runs-on": "ubuntu-latest", "steps": [{"run": "true"}]},
+                    "plan": {"runs-on": "ubuntu-latest", "steps": [{"run": "true"}]},
                 },
             },
         )
