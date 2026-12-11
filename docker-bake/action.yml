@@ -1,4 +1,5 @@
-# Builds our docker bake file
+# Builds docker/docker-bake.hcl with a local buildx builder.
+# The job must assume the ECR push role first.
 inputs:
   push-to-dockerhub:
     description: "Whether to push to Dockerhub as well as ECR"
@@ -30,13 +31,9 @@ runs:
   steps:
     # Get clean environment variables via https://github.com/marketplace/actions/github-environment-variables-action
     - uses: FranzDiebold/github-env-vars-action@v2
-    - name: Set up Docker Buildx
-      uses: docker/setup-buildx-action@v4
-      with:
-        driver: remote
-        endpoint: tcp://remote-buildkit-agent.infrastructure.svc.cluster.local:80
-    - name: Login to Amazon ECR
-      uses: aws-actions/amazon-ecr-login@v2
+    - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+    - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+    - uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
     - name: Build and push
       shell: bash
       run: |
@@ -49,11 +46,9 @@ runs:
             (github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.base.ref)
             || (github.event_name == 'pull_request_target' && github.event.pull_request.head.ref)
             || (github.event_name == 'release' && github.event.release.target_commitish)
+            || (github.event_name == 'push' && github.ref_name)
             || 'unknown' 
         }}
-
-        # Configure our buildkit builders
-        # docker buildx create --name remote-buildkit-agent --driver=remote --use tcp://remote-buildkit-agent.infrastructure.svc.cluster.local:80 || true # Create the builder (might already exist)
 
         # Print what bake is going to do
         VERSION=$IMAGE_PREFIX BRANCH=$TARGET_BRANCH PLATFORMS=${{ inputs.platforms }} PUSH_TO_DOCKERHUB=${{ inputs.push-to-dockerhub }} PUSH_CACHE=${{ inputs.push-cache }} CACHE_ONLY=${{ inputs.cache-only }} docker buildx bake -f docker/docker-bake.hcl --print ${{ inputs.target }}
