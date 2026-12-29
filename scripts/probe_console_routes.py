@@ -371,8 +371,8 @@ def format_alert_label(failures: Sequence[Failure]) -> str:
     if len(full_label) <= MAX_ALERT_LABEL_CHARS:
         return full_label
 
-    # A broad DNS or TLS outage can put the maximum-length network detail on all
-    # 21 endpoints. The full details remain in the workflow log; the Slack label
+    # A broad DNS or TLS outage can put the maximum-length network detail on every
+    # endpoint. The full details remain in the workflow log; the Slack label
     # keeps every endpoint identity and its actionable result category.
     compact_summaries = separator.join(
         f"{failure.endpoint.environment} {failure.endpoint.route} "

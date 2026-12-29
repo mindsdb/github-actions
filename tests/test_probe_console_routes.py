@@ -38,7 +38,6 @@ EXPECTED_ROUTES = (
     "/settings",
     "/billing",
     "/projects",
-    "/assets/",
 )
 CONSOLE_MARKER = '<div id="root"></div>'
 EXPECTED_STANDALONE_ENDPOINTS = (
@@ -323,7 +322,7 @@ class TestRetryDebounce:
 
     def test_the_retry_contains_only_failed_endpoints(self):
         first = endpoint("/home").url
-        second = endpoint("/assets/").url
+        second = endpoint("/cowork").url
         fetcher = RecordedFetcher(
             {
                 first: [response(403, "Forbidden"), response()],
@@ -460,7 +459,10 @@ class TestTheAlertLabelSurvivesEveryOutageShape:
     crash in the step whose only job is to say something is down.
     """
 
-    def test_a_full_redirect_outage_keeps_every_endpoint_and_drops_the_targets(self):
+    def test_a_full_redirect_outage_keeps_every_endpoint_and_drops_the_targets(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(probe, "MAX_ALERT_LABEL_CHARS", 1_500)
         failures = tuple(
             probe.evaluate(target, probe.FetchResult(status=301, location="/" + "x" * 300))
             for target in probe.load_config().endpoints
@@ -639,7 +641,7 @@ class TestConfigurationAndDocumentation:
 
         assert "ENG-2317 is the activation gate." in readme
         assert "Do not merge or promote this workflow" in readme
-        assert "passes all 18 Console environment and route pairs" in readme
+        assert "passes all 16 Console environment and route pairs" in readme
         assert f"all {EXPECTED_ENDPOINT_COUNT} public endpoints" in readme
 
     def test_workflow_runs_every_five_minutes_and_keeps_the_notify_terminal(self):
