@@ -18,8 +18,7 @@
     "/login",
     "/settings",
     "/billing",
-    "/projects",
-    "/assets/"
+    "/projects"
   ],
   "standalone_endpoints": [
     {

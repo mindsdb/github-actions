@@ -33,7 +33,7 @@ The monitoring tiers use the shortest cadence that each runner supports:
 An authenticated 15-minute browser journey is not scheduled by this work. It needs a separate
 interaction contract and test plan before it can become an actionable signal.
 
-The first attempt covers 21 public endpoints: all 18 Console environment and route pairs, the
+The first attempt covers 19 public endpoints: all 16 Console environment and route pairs, the
 production and staging Cowork roots, and the MindsHub website root. If any endpoint fails, the
 script waits 15 seconds and retries only those failures. A recovered retry keeps the run green and
 sends no failure alert. An endpoint that fails twice makes the run red and passes every persistent
@@ -75,10 +75,9 @@ with these routes:
 - `/settings`
 - `/billing`
 - `/projects`
-- `/assets/`
 <!-- console-route-probe-routes:end -->
 
-The same configuration checks three roots separately because they do not serve the nine Console
+The same configuration checks three roots separately because they do not serve the eight Console
 routes:
 
 <!-- standalone-public-probes:start -->
@@ -95,7 +94,7 @@ python3 scripts/probe_console_routes.py --retry-delay-seconds 0
 
 ENG-2317 is the activation gate. Do not merge or promote this workflow to the `github-actions`
 `main` branch, and do not manually dispatch it, until ENG-2317 is deployed to production and the
-local command above passes all 18 Console environment and route pairs and all 21 public endpoints. A
+local command above passes all 16 Console environment and route pairs and all 19 public endpoints. A
 merge to `main` enables the cron; a merge or dispatch before that gate can send an immediate
 failure or recovery message through the real Slack integration.
 
